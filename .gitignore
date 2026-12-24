@@ -1,0 +1,22 @@
+# deps
+node_modules/
+
+# hauki state — kept on disk for rollback, not committed
+.backups/
+proposals/
+applied/
+responses/
+aiwb-host.plan.ast.md.orig
+aiwb-host.plan.ast.md~
+
+# editor cruft
+*~
+\#*#
+.\#*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# logs
+*.log

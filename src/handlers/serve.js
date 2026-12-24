@@ -1,0 +1,356 @@
+import net from 'node:net';
+import http from 'node:http';
+import { spawn, execFileSync } from 'node:child_process';
+import { canSeeWorkspace, hasAnyScope } from '../auth.js';
+import { resolveInWorkspace } from '../util/path.js';
+import {
+  generateServeId,
+  isProcessAlive,
+  killProcessGroup,
+  stopServeRecord,
+} from '../serve-registry.js';
+
+const HOST_OVERRIDE_ENV = ['PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS'];
+
+function hostBaseEnv() {
+  const env = { ...process.env };
+  for (const k of HOST_OVERRIDE_ENV) delete env[k];
+  return env;
+}
+
+function hostForcedEnv() {
+  return {
+    PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+    LD_PRELOAD: '',
+    LD_LIBRARY_PATH: '',
+    NODE_OPTIONS: '',
+  };
+}
+
+function buildEnv(callerEnv, port) {
+  const merged = { ...hostBaseEnv() };
+  if (callerEnv && typeof callerEnv === 'object') {
+    for (const [k, v] of Object.entries(callerEnv)) {
+      if (typeof v === 'string') merged[k] = v;
+    }
+  }
+  Object.assign(merged, hostForcedEnv());
+  merged.PORT = String(port);
+  return merged;
+}
+
+function pickFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : null;
+      srv.close(() => {
+        if (port) resolve(port);
+        else reject(new Error('could not determine free port'));
+      });
+    });
+  });
+}
+
+function probeOnce(port, readinessPath, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: readinessPath || '/',
+        method: 'GET',
+        timeout: timeoutMs,
+      },
+      (res) => {
+        res.resume();
+        resolve({ ok: res.statusCode !== undefined && res.statusCode < 500, status: res.statusCode });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, reason: 'timeout' });
+    });
+    req.on('error', (err) => {
+      resolve({ ok: false, reason: err.code || 'error' });
+    });
+    req.end();
+  });
+}
+
+async function waitForReadiness(port, readinessPath, deadlineMs, isAlive) {
+  const deadline = Date.now() + deadlineMs;
+  while (Date.now() < deadline) {
+    if (!isAlive()) return { ok: false, reason: 'process_exited' };
+    const r = await probeOnce(port, readinessPath, 1000);
+    if (r.ok) return { ok: true, status: r.status };
+    await new Promise((res) => setTimeout(res, 100));
+  }
+  return { ok: false, reason: 'timeout' };
+}
+
+/**
+ * Linux-only bind-address check via `ss -tlnp`.
+ * Returns:
+ *   { checked: true, loopbackOnly: boolean, raw: string }
+ *   { checked: false, reason: string }
+ */
+function checkBindAddress(port) {
+  if (process.platform !== 'linux') {
+    return { checked: false, reason: 'non_linux' };
+  }
+  let raw;
+  try {
+    raw = execFileSync('ss', ['-tlnp'], { encoding: 'utf8', timeout: 2000 });
+  } catch (err) {
+    return { checked: false, reason: 'ss_unavailable' };
+  }
+  const needle = `:${port} `;
+  const lines = raw.split('\n').filter((l) => l.includes(needle));
+  if (lines.length === 0) {
+    return { checked: false, reason: 'no_match' };
+  }
+  let sawLoopback = false;
+  let sawWildcard = false;
+  for (const line of lines) {
+    // ss output columns: State Recv-Q Send-Q Local:Port Peer:Port Process
+    const parts = line.trim().split(/\s+/);
+    const local = parts[3] || '';
+    if (local.startsWith('127.0.0.1:') || local.startsWith('[::1]:')) {
+      sawLoopback = true;
+    } else if (local.startsWith('0.0.0.0:') || local.startsWith('*:') || local.startsWith('[::]:')) {
+      sawWildcard = true;
+    }
+  }
+  if (sawWildcard && !sawLoopback) {
+    return { checked: true, loopbackOnly: false, raw: lines.join('\n') };
+  }
+  return { checked: true, loopbackOnly: true, raw: lines.join('\n') };
+}
+
+function enforceLoopbackEnabled(options) {
+  const policy = options?.servePolicy || {};
+  if (typeof policy.enforceLoopback === 'boolean') return policy.enforceLoopback;
+  return process.platform === 'linux';
+}
+
+export function makeStartServeHandler(store, registry, options = {}) {
+  return async (req, res) => {
+    const { id } = req.params;
+    if (!canSeeWorkspace(req.token, id)) {
+      return res.status(404).json({ error: 'not_found', detail: `Workspace not found: ${id}` });
+    }
+    if (!hasAnyScope(req.token, ['serve', 'admin'])) {
+      return res.status(403).json({ error: 'forbidden', detail: 'Token lacks required scope: serve' });
+    }
+    const ws = store.findWorkspace(id);
+    if (!ws) {
+      return res.status(404).json({ error: 'not_found', detail: `Workspace not found: ${id}` });
+    }
+
+    const body = req.body || {};
+    if (typeof body.command !== 'string' || body.command.length === 0) {
+      return res.status(400).json({ error: 'bad_request', detail: 'command is required' });
+    }
+    const args = Array.isArray(body.args) ? body.args.map(String) : [];
+    const readinessPath = typeof body.readinessPath === 'string' && body.readinessPath.length
+      ? body.readinessPath
+      : '/';
+    const readinessTimeoutMs = Number.isFinite(body.readinessTimeoutMs) && body.readinessTimeoutMs > 0
+      ? body.readinessTimeoutMs
+      : 15000;
+
+    const cwdRel = body.cwd === undefined || body.cwd === null ? '.' : body.cwd;
+    const cwdRes = resolveInWorkspace(ws.path, cwdRel);
+    if (!cwdRes.ok) {
+      return res.status(403).json({ error: 'forbidden', detail: 'cwd rejected' });
+    }
+
+    let port;
+    if (Number.isInteger(body.port) && body.port > 0 && body.port < 65536) {
+      port = body.port;
+    } else {
+      try {
+        port = await pickFreePort();
+      } catch (err) {
+        return res.status(500).json({ error: 'internal_error', detail: err.message });
+      }
+    }
+
+    const env = buildEnv(body.env, port);
+
+    let child;
+    try {
+      child = spawn(body.command, args, {
+        cwd: cwdRes.abs,
+        env,
+        shell: false,
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      return res.status(400).json({ error: 'bad_request', detail: err.message });
+    }
+
+    let exited = false;
+    let exitCode = null;
+    let exitSignal = null;
+    let spawnError = null;
+
+    child.on('error', (err) => {
+      spawnError = err;
+      exited = true;
+    });
+    child.on('exit', (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+    });
+
+    // Drain pipes so the child doesn't block on a full buffer.
+    child.stdout?.on('data', () => {});
+    child.stderr?.on('data', () => {});
+
+    const isAlive = () => !exited && isProcessAlive(child.pid);
+
+    const ready = await waitForReadiness(port, readinessPath, readinessTimeoutMs, isAlive);
+
+    if (!ready.ok) {
+      // Kill the group and do not register.
+      if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
+      if (ready.reason === 'process_exited' || spawnError) {
+        return res.status(400).json({
+          error: 'serve_failed',
+          detail: spawnError ? spawnError.message : `process exited before ready (code=${exitCode} signal=${exitSignal})`,
+        });
+      }
+      return res.status(504).json({
+        error: 'readiness_timeout',
+        detail: `Server did not respond on 127.0.0.1:${port}${readinessPath} within ${readinessTimeoutMs}ms`,
+      });
+    }
+
+    // Bind-address enforcement (Linux only, best-effort).
+    if (enforceLoopbackEnabled(options)) {
+      const check = checkBindAddress(port);
+      if (check.checked && !check.loopbackOnly) {
+        if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
+        return res.status(400).json({
+          error: 'bind_not_loopback',
+          detail: `Server bound to a non-loopback address on port ${port}`,
+        });
+      }
+    }
+
+    const serveId = generateServeId();
+    const record = {
+      serveId,
+      workspaceId: id,
+      port,
+      pid: child.pid,
+      startedAt: new Date().toISOString(),
+      command: body.command,
+      args,
+      readinessPath,
+      workspacePath: ws.path,
+    };
+    registry.add(record);
+
+    req.auditSummary = {
+      argsSummary: `cmd=${body.command} args=${args.length} ws=${id}`,
+      resultSummary: `serveId=${serveId} port=${port}`,
+    };
+
+    res.status(201).json({
+      serveId,
+      port,
+      proxyUrl: `/proxy/${encodeURIComponent(id)}/${encodeURIComponent(serveId)}/`,
+      pid: child.pid,
+      startedAt: record.startedAt,
+    });
+  };
+}
+
+export function makeListServeHandler(store, registry) {
+  return (req, res) => {
+    const { id } = req.params;
+    if (!canSeeWorkspace(req.token, id)) {
+      return res.status(404).json({ error: 'not_found', detail: `Workspace not found: ${id}` });
+    }
+    if (!hasAnyScope(req.token, ['serve', 'admin'])) {
+      return res.status(403).json({ error: 'forbidden', detail: 'Token lacks required scope: serve' });
+    }
+    const ws = store.findWorkspace(id);
+    if (!ws) {
+      return res.status(404).json({ error: 'not_found', detail: `Workspace not found: ${id}` });
+    }
+    const services = registry.listByWorkspace(id).map((r) => ({
+      serveId: r.serveId,
+      port: r.port,
+      proxyUrl: `/proxy/${encodeURIComponent(r.workspaceId)}/${encodeURIComponent(r.serveId)}/`,
+      pid: r.pid,
+      startedAt: r.startedAt,
+    }));
+    req.auditSummary = {
+      argsSummary: `ws=${id}`,
+      resultSummary: `count=${services.length}`,
+    };
+    res.status(200).json({ services });
+  };
+}
+
+export function makeStopServeHandler(store, registry) {
+  return async (req, res) => {
+    const { id, serveId } = req.params;
+    if (!canSeeWorkspace(req.token, id)) {
+      return res.status(404).json({ error: 'not_found', detail: `Workspace not found: ${id}` });
+    }
+    if (!hasAnyScope(req.token, ['serve', 'admin'])) {
+      return res.status(403).json({ error: 'forbidden', detail: 'Token lacks required scope: serve' });
+    }
+    const ws = store.findWorkspace(id);
+    if (!ws) {
+      return res.status(404).json({ error: 'not_found', detail: `Workspace not found: ${id}` });
+    }
+    const record = registry.get(serveId);
+    if (!record || record.workspaceId !== id) {
+      return res.status(404).json({ error: 'not_found', detail: `Serve not found: ${serveId}` });
+    }
+    await stopServeRecord(record);
+    registry.delete(serveId);
+    req.auditSummary = {
+      argsSummary: `serveId=${serveId}`,
+      resultSummary: 'stopped',
+    };
+    res.status(200).json({ ok: true });
+  };
+}
+
+export function makeStopAllServeHandler(store, registry) {
+  return async (req, res) => {
+    const { id } = req.params;
+    if (!canSeeWorkspace(req.token, id)) {
+      return res.status(404).json({ error: 'not_found', detail: `Workspace not found: ${id}` });
+    }
+    if (!hasAnyScope(req.token, ['serve', 'admin'])) {
+      return res.status(403).json({ error: 'forbidden', detail: 'Token lacks required scope: serve' });
+    }
+    const ws = store.findWorkspace(id);
+    if (!ws) {
+      return res.status(404).json({ error: 'not_found', detail: `Workspace not found: ${id}` });
+    }
+    const records = registry.listByWorkspace(id);
+    for (const rec of records) {
+      await stopServeRecord(rec);
+      registry.delete(rec.serveId);
+    }
+    req.auditSummary = {
+      argsSummary: `ws=${id} count=${records.length}`,
+      resultSummary: 'stopped',
+    };
+    res.status(200).json({ ok: true });
+  };
+}

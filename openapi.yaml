@@ -1,0 +1,1358 @@
+openapi: 3.1.0
+info:
+  title: AI Workbench Host API
+  version: 1.0.0
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+  summary: Workbench-host protocol for compute workspaces, exec, files, serve, and peer federation.
+  description: |
+    A **host** is a Node.js daemon the user runs on a machine they own
+    (laptop, home server, VM). It provides isolated workspaces with exec,
+    filesystem, and long-running servers, plus one-directional peer
+    federation with other hosts.
+
+    All routes under `/v1` require a bearer token except where marked
+    `security: []`. Tokens carry scopes; scopes gate specific operations
+    and specific workspaces.
+
+    The console UI at `/admin` uses session cookies internally and is not
+    part of this spec. The CLI talks to a local Unix socket.
+
+    ## Naming
+
+    | Location    | Meaning                                                       |
+    |-------------|---------------------------------------------------------------|
+    | Sandbox     | Browser ESM module in the executor Worker (workbench-side)    |
+    | Host        | This service on a machine you control                         |
+    | Peer        | Someone else's Host                                           |
+    | External    | Registered OpenAPI service (third-party infra)                |
+    | Service     | Umbrella — Host, Peer, or External                            |
+
+    A host is one kind of **service**. The workbench's `net:service:<id>`
+    permission covers hosts, peers, and external APIs with one class.
+
+servers:
+  - url: http://127.0.0.1:7777
+    description: Local host (default)
+  - url: https://{host}
+    description: Remote host behind TLS
+    variables:
+      host:
+        default: my-host.local
+        description: Hostname of the remote host.
+
+tags:
+  - name: discovery
+    description: Public, unauthenticated identity surface.
+  - name: health
+    description: Liveness and aggregate host status.
+  - name: workspaces
+    description: Workspace lifecycle and quota management.
+  - name: exec
+    description: Synchronous command execution inside a workspace.
+  - name: files
+    description: Workspace filesystem read, write, list, and delete.
+  - name: serve
+    description: Long-running servers + reverse proxy.
+  - name: jobs
+    description: Async exec extension (beyond v1 core).
+  - name: peers
+    description: Mutual-consent federation between hosts.
+  - name: audit
+    description: Append-only audit log read view.
+  - name: tokens
+    description: Admin-scoped token management.
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ───────────────────────────── discovery ─────────────────────────────
+  /.well-known/workbench-host:
+    get:
+      tags: [discovery]
+      security: []
+      operationId: getHostIdentity
+      summary: Public host identity
+      description: |
+        Unauthenticated. Returns enough information for a workbench to
+        identify the host, its protocol version, and the capabilities the
+        owner advertises publicly. No secrets, no workspace identifiers.
+      responses:
+        '200':
+          description: Host identity
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, protocolVersion, id, capabilities]
+                properties:
+                  version: { type: string, example: "0.1.0" }
+                  protocolVersion: { type: string, example: "v1" }
+                  id:
+                    type: string
+                    description: Stable host identifier (uuid or fingerprint).
+                  name:
+                    type: string
+                    description: Human-readable host name.
+                  owner:
+                    type: object
+                    properties:
+                      displayName: { type: string }
+                  capabilities:
+                    type: array
+                    description: |
+                      Capabilities advertised publicly. This is the ceiling
+                      of what a peer can request; the owner can narrow it
+                      per-invitation.
+                    items:
+                      type: string
+                      enum: [exec, fs:read, fs:write, fs:list, serve, peers]
+                  publicKey:
+                    type: string
+                    description: |
+                      Base64url-encoded public key for future PKI-based
+                      pairing. Optional in v1.
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  # ───────────────────────────── health ─────────────────────────────
+  /v1/health:
+    get:
+      tags: [health]
+      security: []
+      operationId: health
+      summary: Liveness check
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, uptimeMs, version]
+                properties:
+                  ok: { type: boolean }
+                  uptimeMs: { type: integer }
+                  version: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/status:
+    get:
+      tags: [health]
+      operationId: status
+      summary: Aggregate status
+      responses:
+        '200':
+          description: Host status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workspaces: { type: integer }
+                  processes: { type: integer }
+                  peers: { type: integer }
+                  resourceUse:
+                    type: object
+                    properties:
+                      cpuPct: { type: number }
+                      memMb: { type: integer }
+                      diskMb: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  # ───────────────────────────── workspaces ─────────────────────────────
+  /v1/workspaces:
+    get:
+      tags: [workspaces]
+      operationId: listWorkspaces
+      summary: List workspaces
+      responses:
+        '200':
+          description: Workspaces visible to this token
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workspaces:
+                    type: array
+                    items: { $ref: '#/components/schemas/Workspace' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [workspaces]
+      operationId: createWorkspace
+      summary: Create a workspace
+      description: Requires `workspace-create` or `admin` scope.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id:
+                  type: string
+                  description: |
+                    Caller-supplied id. If absent, host generates one. Must
+                    match `^[a-zA-Z0-9_-]{3,64}$`.
+                quota: { $ref: '#/components/schemas/WorkspaceQuota' }
+                labels:
+                  type: object
+                  additionalProperties: { type: string }
+      responses:
+        '201':
+          description: Workspace created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workspace' }
+        '409':
+          description: Workspace with that id already exists
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v1/workspaces/{id}:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    get:
+      tags: [workspaces]
+      operationId: getWorkspace
+      summary: Get workspace details
+      responses:
+        '200':
+          description: Workspace
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workspace' }
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [workspaces]
+      operationId: deleteWorkspace
+      summary: Delete a workspace
+      description: |
+        Kills all processes in the workspace and removes its filesystem.
+        Irreversible.
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { ok: { type: boolean } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── exec ─────────────────────────────
+  /v1/workspaces/{id}/exec:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    post:
+      tags: [exec]
+      operationId: exec
+      summary: Run a synchronous command
+      description: |
+        Spawns `command` (with `args`) inside the workspace root and waits
+        for exit. Bounded by `timeoutMs` (default 30 000). If the timeout is
+        exceeded the entire process group is SIGKILLed and the response
+        carries `signal: "SIGKILL"` and a non-zero exit code.
+
+        Requires `exec` scope, or `exec` + `workspace:<id>`.
+
+        For longer compute, use `/jobs` (async) or `/serve` (server).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExecRequest' }
+      responses:
+        '200':
+          description: Command completed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExecResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── files ─────────────────────────────
+  /v1/workspaces/{id}/files:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    get:
+      tags: [files]
+      operationId: readFile
+      summary: Read a file
+      description: |
+        Reads a file inside the workspace. Path is relative to the
+        workspace root and validated to never escape it (symlinks
+        resolved, then checked).
+
+        Requires `fs:read` scope.
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { type: string }
+        - name: encoding
+          in: query
+          schema:
+            type: string
+            enum: [utf8, base64]
+            default: base64
+          description: |
+            When utf8, the response body is the text content. When base64,
+            the response body is JSON `{ content, encoding: "base64" }` so
+            binary data is preserved.
+      responses:
+        '200':
+          description: File contents
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                type: object
+                required: [content, encoding]
+                properties:
+                  content: { type: string }
+                  encoding: { type: string, enum: [utf8, base64] }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [files]
+      operationId: writeFile
+      summary: Write a file
+      description: |
+        Writes or overwrites a file. Requires `fs:write` scope. `parents`
+        defaults to true — missing directories are created.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path, content]
+              properties:
+                path: { type: string }
+                content: { type: string }
+                encoding:
+                  type: string
+                  enum: [utf8, base64]
+                  default: utf8
+                parents: { type: boolean, default: true }
+      responses:
+        '200':
+          description: Written
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  size: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [files]
+      operationId: deleteFile
+      summary: Delete a file or directory
+      description: Requires `fs:write` scope.
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { type: string }
+        - name: recursive
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { ok: { type: boolean } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/workspaces/{id}/files/list:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    post:
+      tags: [files]
+      operationId: listFiles
+      summary: List a directory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path: { type: string, default: "" }
+                recursive: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Directory entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/FileEntry' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/workspaces/{id}/files/mkdir:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    post:
+      tags: [files]
+      operationId: makeDir
+      summary: Create a directory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path: { type: string }
+                parents: { type: boolean, default: true }
+      responses:
+        '200':
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { ok: { type: boolean } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── serve ─────────────────────────────
+  /v1/workspaces/{id}/serve:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    post:
+      tags: [serve]
+      operationId: startServe
+      summary: Start a long-running server
+      description: |
+        Spawns a process expected to bind a port. The host waits for the
+        port to respond at `readinessPath` before returning, or fails with
+        504 after `readinessTimeoutMs`.
+
+        The process MUST bind to `127.0.0.1:<port>` — the host exposes it
+        through the `/proxy/…` reverse proxy. Direct binds to `0.0.0.0` are
+        detected and rejected if `servePolicy.bindHost` is `127.0.0.1`.
+
+        Requires `serve` scope.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ServeRequest' }
+      responses:
+        '201':
+          description: Server started
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServeResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '504':
+          description: Server did not become ready in time
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    get:
+      tags: [serve]
+      operationId: listServe
+      summary: List running servers in the workspace
+      responses:
+        '200':
+          description: Servers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  services:
+                    type: array
+                    items: { $ref: '#/components/schemas/ServeResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [serve]
+      operationId: stopAllServe
+      summary: Stop all servers in the workspace
+      responses:
+        '200':
+          description: Stopped
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { ok: { type: boolean } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/workspaces/{id}/serve/{serveId}:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+      - $ref: '#/components/parameters/ServeId'
+    delete:
+      tags: [serve]
+      operationId: stopServe
+      summary: Stop one server
+      responses:
+        '200':
+          description: Stopped
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { ok: { type: boolean } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /proxy/{workspaceId}/{serveId}/{path}:
+    parameters:
+      - name: workspaceId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: serveId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: path
+        in: path
+        required: true
+        schema: { type: string }
+        description: Passthrough path after the serve id.
+    get:
+      tags: [serve]
+      operationId: proxyGet
+      summary: Reverse-proxy a GET
+      description: |
+        Forwards to the upstream server. Auth via bearer token with
+        `serve` or `fs:read` scope, or via the serve's proxy key.
+        CORS headers are added for origins in `allowOrigins`.
+      responses:
+        '200': { description: Upstream response }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { description: Upstream unavailable }
+    post:
+      tags: [serve]
+      operationId: proxyPost
+      summary: Reverse-proxy a POST
+      responses:
+        '200': { description: Upstream response }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [serve]
+      operationId: proxyPut
+      summary: Reverse-proxy a PUT
+      responses:
+        '200': { description: Upstream response }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [serve]
+      operationId: proxyDelete
+      summary: Reverse-proxy a DELETE
+      responses:
+        '200': { description: Upstream response }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [serve]
+      operationId: proxyPatch
+      summary: Reverse-proxy a PATCH
+      responses:
+        '200': { description: Upstream response }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── jobs (extension) ─────────────────────────────
+  /v1/workspaces/{id}/jobs:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    post:
+      tags: [jobs]
+      operationId: startJob
+      summary: Start an async job
+      description: |
+        Same request shape as `/exec`, but returns immediately with a
+        job id. Clients poll `/jobs/{jobId}` for status. Requires `exec`
+        scope. Extension beyond the minimal v1 core; the sync `/exec`
+        endpoint is always present.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExecRequest' }
+      responses:
+        '202':
+          description: Job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    get:
+      tags: [jobs]
+      operationId: listJobs
+      summary: List jobs in the workspace
+      responses:
+        '200':
+          description: Jobs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs:
+                    type: array
+                    items: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/workspaces/{id}/jobs/{jobId}:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+      - $ref: '#/components/parameters/JobId'
+    get:
+      tags: [jobs]
+      operationId: getJob
+      summary: Get job status and result
+      responses:
+        '200':
+          description: Job
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/workspaces/{id}/jobs/{jobId}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+      - $ref: '#/components/parameters/JobId'
+    post:
+      tags: [jobs]
+      operationId: cancelJob
+      summary: Cancel a job
+      responses:
+        '200':
+          description: Cancel request accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { ok: { type: boolean } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── peers ─────────────────────────────
+  /v1/peers:
+    get:
+      tags: [peers]
+      operationId: listPeers
+      summary: List peers
+      description: |
+        Lists all peer records — both inbound (callers we accepted) and
+        outbound (hosts we call). Requires `admin` scope.
+      responses:
+        '200':
+          description: Peers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  peers:
+                    type: array
+                    items: { $ref: '#/components/schemas/Peer' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/peers/invitations:
+    post:
+      tags: [peers]
+      operationId: createPeerInvitation
+      summary: Create a peer invitation
+      description: |
+        Generates a one-time invitation the owner shares with a peer
+        out-of-band. Requires `admin` scope.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                displayName: { type: string }
+                offeredCapabilities:
+                  type: array
+                  items: { type: string }
+                  description: |
+                    Subset of host capabilities this invitation offers. A
+                    peer can only request what's here.
+                ttlSec: { type: integer, default: 900 }
+      responses:
+        '201':
+          description: Invitation created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PeerInvitation' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/peers/register:
+    post:
+      tags: [peers]
+      security: []
+      operationId: registerPeer
+      summary: Register as a peer using an invitation
+      description: |
+        Unauthenticated at the network layer; the invitation secret is the
+        credential. Creates a **pending** peer record on the host that owns
+        the invitation. Returns a `peerId` the caller polls for the outcome.
+
+        The host's console shows a notification for the owner to accept or
+        reject.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PeerRegistration' }
+      responses:
+        '201':
+          description: Registration pending
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [peerId, status]
+                properties:
+                  peerId: { type: string }
+                  status:
+                    type: string
+                    enum: [pending]
+        '403':
+          description: Invitation expired or secret invalid
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v1/peer-registrations/{peerId}:
+    get:
+      tags: [peers]
+      security: []
+      operationId: pollPeerRegistration
+      summary: Poll for peer registration outcome
+      description: |
+        Caller presents the invitation secret to prove it owns the
+        registration. Once accepted, the response includes a bearer token
+        the caller uses to invoke the host's services.
+      parameters:
+        - name: peerId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: invitationId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: secret
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Current registration status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [pending, accepted, rejected, expired]
+                  token:
+                    type: string
+                    description: |
+                      Present only when status is `accepted`. Bearer token
+                      the peer uses for all future calls to this host.
+        '403':
+          description: Invitation secret invalid
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/peers/{peerId}/accept:
+    post:
+      tags: [peers]
+      operationId: acceptPeer
+      summary: Accept a pending peer registration
+      description: |
+        Owner action at the console or via CLI. Confirms which of the
+        requested capabilities are granted. The `tokenForPeer` returned
+        here is delivered to the peer via their polling of
+        `/peer-registrations/{peerId}`. Requires `admin` scope.
+      parameters:
+        - name: peerId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                acceptedCapabilities:
+                  type: array
+                  items: { type: string }
+      responses:
+        '200':
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  tokenForPeer:
+                    type: string
+                    description: |
+                      Returned once. Delivered to the peer via their next
+                      poll of `/peer-registrations/{peerId}`.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/peers/{peerId}/reject:
+    post:
+      tags: [peers]
+      operationId: rejectPeer
+      summary: Reject a pending registration
+      parameters:
+        - name: peerId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Rejected
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { ok: { type: boolean } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/peers/{peerId}:
+    parameters:
+      - name: peerId
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      tags: [peers]
+      operationId: revokePeer
+      summary: Revoke a peer
+      description: |
+        Revokes the peer's token immediately. Subsequent calls from that
+        peer return 401. Requires `admin` scope.
+      responses:
+        '200':
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { ok: { type: boolean } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ───────────────────────────── audit ─────────────────────────────
+  /v1/audit:
+    get:
+      tags: [audit]
+      operationId: queryAudit
+      summary: Query the audit log
+      description: |
+        Returns recent audit entries. Filterable by time, workspace,
+        operation, and token. The audit log is append-only JSONL on disk;
+        this endpoint is a read view.
+      parameters:
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+        - name: until
+          in: query
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 100, maximum: 1000 }
+        - name: workspaceId
+          in: query
+          schema: { type: string }
+        - name: op
+          in: query
+          schema: { type: string }
+        - name: tokenId
+          in: query
+          schema: { type: string }
+        - name: source
+          in: query
+          schema: { type: string, enum: [workbench, peer, console, cli] }
+      responses:
+        '200':
+          description: Audit entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/AuditEntry' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  # ───────────────────────────── tokens ─────────────────────────────
+  /v1/tokens:
+    get:
+      tags: [tokens]
+      operationId: listTokens
+      summary: List tokens
+      description: Requires `admin` scope.
+      responses:
+        '200':
+          description: Tokens
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tokens:
+                    type: array
+                    items: { $ref: '#/components/schemas/Token' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [tokens]
+      operationId: createToken
+      summary: Create a token
+      description: |
+        Requires `admin` scope. The plaintext token is returned once and
+        never retrievable again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scopes]
+              properties:
+                name: { type: string }
+                scopes:
+                  type: array
+                  items: { type: string }
+      responses:
+        '201':
+          description: Token created
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Token'
+                  - type: object
+                    properties:
+                      token:
+                        type: string
+                        description: Plaintext; shown once.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/tokens/{tokenId}:
+    parameters:
+      - name: tokenId
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      tags: [tokens]
+      operationId: revokeToken
+      summary: Revoke a token
+      description: Requires `admin` scope.
+      responses:
+        '200':
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { ok: { type: boolean } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: |
+        Token of form `aiwb_<base64url>`. Issued via the console, the CLI,
+        or peer pairing. Carries scopes; scopes gate operations. Revocable
+        individually. See `/v1/tokens` and the scopes description in the
+        `Token` schema.
+
+  parameters:
+    WorkspaceId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+      description: Workspace identifier.
+    ServeId:
+      name: serveId
+      in: path
+      required: true
+      schema: { type: string }
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      schema: { type: string }
+
+  responses:
+    BadRequest:
+      description: Malformed request
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Missing or invalid bearer token
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: Token lacks required scope or workspace access
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Short machine-readable error code.
+        detail:
+          type: string
+          description: Human-readable explanation.
+
+    WorkspaceQuota:
+      type: object
+      properties:
+        cpu:
+          type: number
+          description: Fractional CPU cores (cgroup cpu.max) or shares.
+        memMb: { type: integer }
+        diskMb: { type: integer }
+
+    Workspace:
+      type: object
+      required: [id, createdAt, quota]
+      properties:
+        id: { type: string }
+        path:
+          type: string
+          description: Host-local absolute path of the workspace root.
+        createdAt: { type: string, format: date-time }
+        quota: { $ref: '#/components/schemas/WorkspaceQuota' }
+        usage:
+          type: object
+          description: Current resource use; computed at read time.
+          properties:
+            cpuPct: { type: number }
+            memMb: { type: integer }
+            diskMb: { type: integer }
+            processes: { type: integer }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+
+    FileEntry:
+      type: object
+      required: [name, kind, size]
+      properties:
+        name: { type: string }
+        kind: { type: string, enum: [file, dir, symlink] }
+        size: { type: integer }
+        mtime: { type: string, format: date-time }
+
+    ExecRequest:
+      type: object
+      required: [command]
+      properties:
+        command:
+          type: string
+          description: |
+            Executable to run. Resolved against a restricted PATH by
+            default; use an absolute path inside the workspace to run a
+            specific binary.
+        args:
+          type: array
+          items: { type: string }
+        cwd:
+          type: string
+          description: |
+            Working directory relative to the workspace root. Defaults to
+            the root. Validated to stay inside the workspace.
+        env:
+          type: object
+          description: |
+            Environment overrides, merged onto the host's base environment.
+            Certain names (PATH, LD_PRELOAD, …) are overwritten by the host
+            to preserve isolation.
+          additionalProperties: { type: string }
+        stdin:
+          type: string
+          description: Base64-encoded stdin payload. Optional.
+        timeoutMs:
+          type: integer
+          default: 30000
+          description: |
+            Wall-clock budget. On expiry the entire process group is
+            SIGKILLed and the response carries `signal: "SIGKILL"` with
+            non-zero exit code.
+
+    ExecResponse:
+      type: object
+      required: [exitCode, durationMs]
+      properties:
+        stdout: { type: string }
+        stderr: { type: string }
+        exitCode: { type: integer }
+        signal:
+          type: [string, 'null']
+          description: Present when the process was signalled.
+        durationMs: { type: integer }
+
+    ServeRequest:
+      type: object
+      required: [command]
+      properties:
+        command: { type: string }
+        args:
+          type: array
+          items: { type: string }
+        cwd: { type: string }
+        env:
+          type: object
+          additionalProperties: { type: string }
+        port:
+          type: integer
+          description: |
+            Port the process is expected to bind on `127.0.0.1`. If
+            omitted, the host picks a free port and passes it in the
+            `PORT` env var.
+        readinessPath:
+          type: string
+          default: /
+          description: |
+            HTTP path polled on `127.0.0.1:{port}` until it responds
+            with any non-5xx status.
+        readinessTimeoutMs:
+          type: integer
+          default: 15000
+
+    ServeResponse:
+      type: object
+      required: [serveId, port, proxyUrl]
+      properties:
+        serveId: { type: string }
+        port:
+          type: integer
+          description: Port the process is bound to on 127.0.0.1.
+        proxyUrl:
+          type: string
+          description: |
+            URL the workbench (or sandbox via workbench) uses to reach
+            the server. The host reverse-proxies through
+            `/proxy/{workspaceId}/{serveId}/`.
+        pid: { type: integer }
+        startedAt: { type: string, format: date-time }
+
+    Job:
+      type: object
+      required: [id, workspaceId, status, createdAt]
+      properties:
+        id: { type: string }
+        workspaceId: { type: string }
+        status:
+          type: string
+          enum: [queued, running, done, error, cancelled]
+        createdAt: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time }
+        request: { $ref: '#/components/schemas/ExecRequest' }
+        result: { $ref: '#/components/schemas/ExecResponse' }
+
+    Peer:
+      type: object
+      required: [id, direction, status, displayName]
+      properties:
+        id: { type: string }
+        direction:
+          type: string
+          enum: [inbound, outbound]
+          description: |
+            inbound — this peer can call us (we issued a token).
+            outbound — we can call this peer (they issued a token).
+            Bidirectional pairing is two peers, one in each direction.
+        status:
+          type: string
+          enum: [pending, accepted, rejected, revoked]
+        displayName: { type: string }
+        url: { type: string }
+        capabilitiesOffered:
+          type: array
+          description: |
+            Capabilities this peer was offered (inbound) or that we
+            advertised (outbound).
+          items: { type: string }
+        capabilitiesAccepted:
+          type: array
+          description: |
+            Capabilities actually granted after accept. Subset of
+            `capabilitiesOffered`.
+          items: { type: string }
+        createdAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time }
+
+    PeerInvitation:
+      type: object
+      required: [id, secret, url, expiresAt]
+      properties:
+        id: { type: string }
+        secret:
+          type: string
+          description: Shown once at creation. Share out-of-band.
+        url:
+          type: string
+          description: URL the peer POSTs to at `/v1/peers/register`.
+        expiresAt: { type: string, format: date-time }
+        offeredCapabilities:
+          type: array
+          items: { type: string }
+
+    PeerRegistration:
+      type: object
+      required: [invitationId, secret, displayName, url]
+      properties:
+        invitationId: { type: string }
+        secret: { type: string }
+        displayName: { type: string }
+        url:
+          type: string
+          description: |
+            URL of the registering peer's host. Stored on the accepting
+            side for future callbacks and peer display.
+        capabilitiesRequested:
+          type: array
+          items: { type: string }
+
+    AuditEntry:
+      type: object
+      required: [id, ts, op, status]
+      properties:
+        id: { type: string }
+        ts: { type: string, format: date-time }
+        op:
+          type: string
+          description: |
+            Operation name, e.g. `exec`, `files.write`, `serve.start`,
+            `peer.accept`, `token.create`.
+        workspaceId: { type: string }
+        tokenId: { type: string }
+        source:
+          type: string
+          enum: [workbench, peer, console, cli]
+        argsSummary:
+          type: string
+          description: Redacted / truncated argument summary.
+        resultSummary: { type: string }
+        durationMs: { type: integer }
+        status:
+          type: string
+          enum: [ok, error]
+
+    Token:
+      type: object
+      required: [id, scopes, createdAt]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        scopes:
+          type: array
+          description: |
+            Scope strings. Global scopes apply to all workspaces the token
+            can see; `workspace:<id>` narrows the token to one workspace.
+            `admin` unlocks `/v1/tokens`, `/v1/peers/*`, host config.
+          items: { type: string }
+        createdAt: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
