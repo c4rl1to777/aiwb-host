@@ -132,130 +132,66 @@
 
 ### GLOBAL {state-global-0001}
 > current_phase: aiwb-host-phase-0006
-> ai_focus: "Phase 0006 slice 2: audit tail + config + install-service + README + invite URL fix"
+> ai_focus: "CORS: app-level ACAO on .well-known and /v1/* for allowOrigins, plus OPTIONS preflight"
 > response_guidance: ""
 > iteration_goal: Add CLI audit tail, config get/set, install-service/uninstall-service (systemd/launchd), README.md; fix peer invite URL construction to use config bind+port. ~8 new tests.
 > iteration_instructions: |
-  ITERATION: aiwb-host phase 0006, slice 2 — remaining CLI + invite URL fix + README
+  CORS FIX. The workbench (origin http://localhost:5173) cannot call the host
+  cross-origin. Diagnostics:
   
-  SCOPE — three things:
+    curl -i http://127.0.0.1:7777/.well-known/workbench-host -H "Origin: http://localhost:5173"
+    → 200 OK but NO Access-Control-Allow-Origin header in response.
   
-  A) FIX: invitation URL construction (src/handlers/peers.js)
-     Currently builds URL from req.protocol/req.hostname — breaks when the
-     request arrives via the Unix socket (req.hostname defaults to
-     "localhost", req.port undefined → missing port).
+  allowOrigins is set to ["http://localhost:5173","http://127.0.0.1:5173"] in
+  config.json (verified). Daemon was restarted. Still no ACAO.
   
-     FIX: build from config instead:
-       const bind = (config.bind && config.bind !== '0.0.0.0')
-         ? config.bind : '127.0.0.1';
-       const url = `http://${bind}:${config.port}/v1/peers/register`;
+  Root cause hypothesis: the CORS middleware is mounted only on /proxy/*, not at
+  app level. .well-known and /v1/* need CORS too — the workbench fetches both
+  cross-origin.
   
-     Where config is read: store.config() or store.readConfig() — use
-     whatever the store already exposes. Config lives at
-     <hostDir>/config.json. If config doesn't have bind/port yet, default
-     to 127.0.0.1 and 7777.
+  Fix:
   
-     The invitation .url field in the response and in peers.json must
-     now be correct: "http://127.0.0.1:7777/v1/peers/register".
+  1. Move CORS middleware to app level. If a single `cors()` call is used with
+     the config allowOrigins, ensure it's applied before route handlers, not
+     inside a route-scoped handler. Example (Express 5):
   
-  B) CLI SLICE 2:
+       import cors from 'cors';
+       app.use(cors({
+         origin: (origin, cb) => {
+           if (!origin) return cb(null, true);  // non-browser
+           const allowed = config.allowOrigins || [];
+           cb(null, allowed.includes(origin));
+         },
+         credentials: false,
+         allowedHeaders: ['Authorization', 'Content-Type'],
+         methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+         maxAge: 600,
+       }));
   
-     src/cli/commands/audit.js      — `aiwb-host audit tail [-f] [-n N]`
-       - GET /v1/audit?limit=N (default 20) via socket
-       - Print table: TS | OP | WS | STATUS | DURATION | SUMMARY
-       - -f: poll every 2s, print new entries since last seen ts
-       - Ctrl-C clean exit (no leaked timers)
+     Note: `cors()` automatically adds Vary: Origin and handles OPTIONS preflight.
   
-     src/cli/commands/config.js     — `aiwb-host config get <key>`
-                                     `aiwb-host config set <key> <value>`
-       - Read/write <hostDir>/config.json directly (not via socket —
-         no API for config)
-       - Keys: bind, port, quotaDefaults.cpu, quotaDefaults.memMb,
-         quotaDefaults.diskMb, allowOrigins (comma-split → array),
-         logLevel
-       - Dot-path resolution for nested keys (quotaDefaults.cpu)
-       - `config get` with no key → print full config as JSON
+  2. Verify: for cross-origin requests from an origin in allowOrigins:
+     - GET with simple headers → response has ACAO
+     - OPTIONS preflight → 204 with ACAM, ACAH
+     - Request from a NON-allowed origin → no ACAO in response (browser blocks)
   
-     src/cli/commands/service.js    — `aiwb-host install-service`
-                                     `aiwb-host uninstall-service`
-       - Linux: write ~/.config/systemd/user/aiwb-host.service
-         (user unit, not system — no root needed)
-         Content:
-           [Unit]
-           Description=AI Workbench Host
-           After=network.target
+  3. Do NOT enable credentials: true (no cookies involved in /v1/*; bearer tokens
+     come in Authorization header). credentials: true + origin: '*' would be
+     rejected by browsers anyway.
   
-           [Service]
-           Type=simple
-           ExecStart=<node> <work_root>/src/index.js
-           Restart=on-failure
-           Environment=AIWB_HOST_DIR=<resolved hostDir>
+  Tests to add/verify:
   
-           [Install]
-           WantedBy=default.target
-         Print next steps:
-           systemctl --user daemon-reload
-           systemctl --user enable --now aiwb-host
-         Do NOT auto-enable — user runs the commands.
-       - macOS: write ~/Library/LaunchAgents/com.aiwb.host.plist
-         Standard plist with ProgramArguments, KeepAlive, StandardOutPath.
-         Print next steps:
-           launchctl load ~/Library/LaunchAgents/com.aiwb.host.plist
-       - Windows: print "install-service not supported on Windows in v1;
-         run `aiwb-host start` manually or use Task Scheduler"
-       - uninstall-service: rm the file, print disable commands.
+    - curl -i with Origin: http://localhost:5173 → ACAO present
+    - curl -i with Origin: http://evil.example → no ACAO (rejected)
+    - curl -X OPTIONS -H "Origin: http://localhost:5173"
+        -H "Access-Control-Request-Method: POST"
+        -H "Access-Control-Request-Headers: Authorization, Content-Type"
+        http://127.0.0.1:7777/v1/workspaces/smoke/exec
+      → 204 with ACAM, ACAH, ACAO
   
-     src/cli/index.js (modify) — wire the 3 new subcommands
-       Update usage text.
-  
-  C) README.md (new file at work_root):
-     1-page install guide:
-       - npm install -g . (or npm link for dev)
-       - aiwb-host start — bootstraps admin token on first run
-       - aiwb-host token create --scopes exec,fs:read --name mytoken
-     1-page quickstart for each workflow:
-       - Create workspace, exec a command
-       - Start a server (serve), hit /proxy/.../*
-       - Peer pairing (invite + register + accept)
-     CLI reference table (all subcommands with one-line description)
-     Env vars section:
-       - AIWB_HOST_DIR: overrides ~/.aiwb-host for both host and CLI.
-         Example: `AIWB_HOST_DIR=/tmp/x aiwb-host start`
-       - AIWB_HOST_SOCKET: overrides socket path directly (CLI only)
-     Security notes:
-       - Unix socket at <hostDir>/admin.sock, mode 0600
-       - The socket is the CLI's credential — auto-admin
-       - Windows: HTTP-only (no socket); CLI uses bearer token
-     Reference to docs/console.md for the browser console
-  
-  NEW FILES:
-    src/cli/commands/audit.js
-    src/cli/commands/config.js
-    src/cli/commands/service.js
-    README.md
-  
-  MODIFY:
-    src/handlers/peers.js     (invitation URL construction — A)
-    src/cli/index.js          (wire new subcommands + usage text)
-  
-  TESTS (test/cli.test.js additions, ~8 new tests):
-    1. audit tail prints last N entries (create 3 via exec, call audit
-       tail -n 2 → 2 rows in output)
-    2. config get returns value (set via direct file, get via CLI)
-    3. config set writes to config.json (verify file after)
-    4. config set allowOrigins=a,b → array in file
-    5. install-service writes systemd unit at expected path
-       (test with HOME=/tmp/testdir override; check file contents)
-    6. uninstall-service removes the unit file
-    7. Peer invite URL contains port (call peer invite via socket,
-       verify output has ":7777" or whatever configured port)
-    8. Config set/get for nested key (quotaDefaults.cpu)
-  
-  REPORT: file list, test count, anything interpreted.
-  
-  DO NOT modify: openapi.yaml, DESIGN.md, aiwb-host.plan.ast.md.
-  DO NOT emit ast-md blocks. Only file: blocks.
-> context_files: [aiwb-host-file-0002, aiwb-host-file-0001, aiwb-host-file-0003, aiwb-host-file-0032, aiwb-host-file-0033, aiwb-host-file-0034, aiwb-host-file-0038, aiwb-host-file-0039, aiwb-host-file-0040, aiwb-host-file-0035, aiwb-host-file-0031, aiwb-host-file-0005, aiwb-host-file-0028, aiwb-host-file-0017, aiwb-host-file-0009, aiwb-host-file-0037, aiwb-host-file-0036]
+  Do NOT touch: proxy CORS (if it exists, keep it — it works), auth, workspaces,
+  exec, peer federation. Only the CORS policy application.
+> context_files: [aiwb-host-file-0017, aiwb-host-file-0004, aiwb-host-file-0031, aiwb-host-file-0027, aiwb-host-file-0007, aiwb-host-file-0042, aiwb-host-file-0006, aiwb-host-file-0035, aiwb-host-file-0005, aiwb-host-file-0018, aiwb-host-file-0041, aiwb-host-file-0012, aiwb-host-file-0013, aiwb-host-file-0043, aiwb-host-file-0028, aiwb-host-file-0044, aiwb-host-file-0045, aiwb-host-file-0019, aiwb-host-file-0008, aiwb-host-file-0011]
 > last_build_id: ""
 > last_build_status: ""
 
@@ -874,6 +810,41 @@
 ### aiwb-host-file-0040 {aiwb-host-file-0040}
 > type: file
 > path: src/cli/commands/peer.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0041 {aiwb-host-file-0041}
+> type: file
+> path: src/handlers/discovery.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0042 {aiwb-host-file-0042}
+> type: file
+> path: src/serve-registry.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0043 {aiwb-host-file-0043}
+> type: file
+> path: src/handlers/health.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0044 {aiwb-host-file-0044}
+> type: file
+> path: src/handlers/proxy.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0045 {aiwb-host-file-0045}
+> type: file
+> path: src/handlers/serve.js
 > role: target
 > include: full
 > status: active

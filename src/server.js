@@ -4,9 +4,58 @@ import { buildConsoleRouter } from './console/index.js';
 import { sessionAuth } from './console/session.js';
 import { ServeRegistry } from './serve-registry.js';
 
+function readAllowOrigins(store, options) {
+  if (Array.isArray(options.allowOrigins)) return options.allowOrigins;
+  try {
+    if (typeof store.readConfig === 'function') {
+      const cfg = store.readConfig() || {};
+      if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
+    } else if (typeof store.config === 'function') {
+      const cfg = store.config() || {};
+      if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
+    }
+  } catch { /* ignore */ }
+  return [];
+}
+
+/**
+ * App-level CORS for /.well-known and /v1/* (and everything except /proxy/*,
+ * which has its own CORS handling in the proxy handler).
+ * - Adds ACAO only for origins in allowOrigins.
+ * - Handles OPTIONS preflight with 204 + ACAM/ACAH.
+ * - Never sets credentials: true.
+ */
+function appCors(store, options) {
+  return (req, res, next) => {
+    if (req.path.startsWith('/proxy/')) return next();
+    const origin = req.headers.origin;
+    if (!origin) return next();
+
+    const allow = readAllowOrigins(store, options);
+    const allowed = allow.includes(origin);
+
+    res.setHeader('Vary', 'Origin');
+
+    if (allowed) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+
+    if (req.method === 'OPTIONS' && req.headers['access-control-request-method']) {
+      if (allowed) return res.status(204).end();
+      return res.status(204).end();
+    }
+
+    next();
+  };
+}
+
 export function createApp(store, options = {}) {
   const app = express();
   app.disable('x-powered-by');
+  app.use(appCors(store, options));
   const jsonParser = express.json({ limit: '50mb' });
   app.use((req, res, next) => {
       if (req.path.startsWith('/proxy/')) return next();
