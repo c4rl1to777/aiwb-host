@@ -967,6 +967,7 @@
 > description: reverse-chronological.
 > format: - YYYY-MM-DD · author · NODE_ID · summary
 > entries: |
+  2026-12-24 · ai · aiwb-host-0001 · v1.0.0 pushed to GitHub — tag v1.0.0, c4rl1to777/aiwb-host on origin/main
   2026-12-24 · ai · aiwb-host-phase-0006 · complete — CLI + daemon + README; v1.0 feature-complete; 136/136 green
   2026-12-24 · ai · aiwb-host-phase-0005 · complete — console peers page + E2E; 115/115 green; full lifecycle verified via console
   2026-12-24 · ai · aiwb-host-phase-0005 · slice 1 — peer federation API; 110/110 green; token delivery sequence verified (accept→poll-once→cleared); revocation immediate (401)

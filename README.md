@@ -284,6 +284,18 @@ Test isolation: each suite gets its own temp state dir via `makeTestApp()` / `ma
 
 ---
 
+## Running the workbench against a local host
+
+The workbench (ai-workbench) must be running on **localhost** (e.g.
+`http://localhost:5173`) when talking to a host on `127.0.0.1:7777`.
+HTTPS tunnel for workbench↔DeepSeek is fine, but the browser blocks
+HTTPS→HTTP-to-127.0.0.1, so host calls need to be same-machine.
+
+    aiwb-host config set allowOrigins http://localhost:5173,http://127.0.0.1:5173
+    # restart the daemon
+
+---
+
 ## Known limitations (v1.0)
 
 - **Jobs are not implemented.** `POST /v1/workspaces/{id}/jobs` and `GET …/jobs/{jobId}` are in `openapi.yaml` but deferred to v2. Use `exec` (synchronous, bounded by `timeoutMs`) or `serve` (long-running) for now.
