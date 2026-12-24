@@ -3,6 +3,7 @@ import path from 'node:path';
 import { Store, defaultWorkRoot } from './store.js';
 import { createApp } from './server.js';
 import { createSocketApp, mountSocket } from './socket.js';
+import { readConfig } from './console/config-io.js';
 
 export function bootstrap(workRoot = defaultWorkRoot()) {
   const store = new Store(workRoot);
@@ -12,8 +13,9 @@ export function bootstrap(workRoot = defaultWorkRoot()) {
     console.log(`ADMIN TOKEN (shown once — store it): ${plaintext}`);
   }
 
-  const app = createApp(store);
-  return { app, store };
+  const config = readConfig(workRoot);
+  const app = createApp(store, { config });
+  return { app, store, config };
 }
 
 const isMain = process.argv[1] && import.meta.url === new URL('file://' + process.argv[1]).href;

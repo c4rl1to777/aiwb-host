@@ -132,66 +132,106 @@
 
 ### GLOBAL {state-global-0001}
 > current_phase: aiwb-host-phase-0006
-> ai_focus: "CORS: app-level ACAO on .well-known and /v1/* for allowOrigins, plus OPTIONS preflight"
+> ai_focus: Fix readAllowOrigins — config nested under options.config; add CORS tests
 > response_guidance: ""
-> iteration_goal: Add CLI audit tail, config get/set, install-service/uninstall-service (systemd/launchd), README.md; fix peer invite URL construction to use config bind+port. ~8 new tests.
+> iteration_goal: "Add app-level CORS middleware so the workbench (http://localhost:5173) can read .well-known and call /v1/* cross-origin with bearer auth. ACAO/ACAM/ACAH emitted only for origins in config.allowOrigins. OPTIONS preflight returns 204. /proxy/* keeps its own CORS."
 > iteration_instructions: |
-  CORS FIX. The workbench (origin http://localhost:5173) cannot call the host
-  cross-origin. Diagnostics:
+  CORS FIX (real). The middleware runs — Vary: Origin is set on every response —
+  but ACAO is not emitted for any origin, including the ones present in
+  ~/.aiwb-host/config.json.
   
+  Verified via curl:
     curl -i http://127.0.0.1:7777/.well-known/workbench-host -H "Origin: http://localhost:5173"
-    → 200 OK but NO Access-Control-Allow-Origin header in response.
+    → 200 OK, Vary: Origin, NO Access-Control-Allow-Origin
   
-  allowOrigins is set to ["http://localhost:5173","http://127.0.0.1:5173"] in
-  config.json (verified). Daemon was restarted. Still no ACAO.
+    curl -i http://127.0.0.1:7777/.well-known/workbench-host -H "Origin: http://127.0.0.1:5173"
+    → same — no ACAO
   
-  Root cause hypothesis: the CORS middleware is mounted only on /proxy/*, not at
-  app level. .well-known and /v1/* need CORS too — the workbench fetches both
-  cross-origin.
+    curl -i -X OPTIONS http://127.0.0.1:7777/v1/health \
+      -H "Origin: http://localhost:5173" \
+      -H "Access-Control-Request-Method: GET" \
+      -H "Access-Control-Request-Headers: Authorization"
+    → 204 with Vary: Origin, NO ACAO, NO ACAM, NO ACAH
   
-  Fix:
+  Config file is correct:
+    $ grep allowOrigins ~/.aiwb-host/config.json
+    → "allowOrigins": ["http://localhost:5173", "http://127.0.0.1:5173"]
   
-  1. Move CORS middleware to app level. If a single `cors()` call is used with
-     the config allowOrigins, ensure it's applied before route handlers, not
-     inside a route-scoped handler. Example (Express 5):
+  DIAGNOSIS (verify before fixing):
+  1. Look at src/index.js — find `createApp(...)`. Note the shape of the second
+     argument `options`:
+     - Is `options` an object with config NESTED under options.config?
+       (e.g. createApp(store, { config, serveRegistry, logger }))
+     - Or is options empty/undefined at the call site?
+  2. Check src/store.js — does the store object returned by createStore() have
+     a `readConfig()` method or a `config()` method? (It's a token store —
+     likely no.)
+  3. Confirm: readAllowOrigins(store, options) currently checks options.allowOrigins
+     (flat), store.readConfig, store.config. If options has config nested and
+     store has none of the config methods → returns []. That's the bug.
   
-       import cors from 'cors';
-       app.use(cors({
-         origin: (origin, cb) => {
-           if (!origin) return cb(null, true);  // non-browser
-           const allowed = config.allowOrigins || [];
-           cb(null, allowed.includes(origin));
-         },
-         credentials: false,
-         allowedHeaders: ['Authorization', 'Content-Type'],
-         methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-         maxAge: 600,
-       }));
+  FIX (recommended — defensive, works regardless of call site shape):
   
-     Note: `cors()` automatically adds Vary: Origin and handles OPTIONS preflight.
+  In src/server.js, extend readAllowOrigins:
   
-  2. Verify: for cross-origin requests from an origin in allowOrigins:
-     - GET with simple headers → response has ACAO
-     - OPTIONS preflight → 204 with ACAM, ACAH
-     - Request from a NON-allowed origin → no ACAO in response (browser blocks)
+    function readAllowOrigins(store, options) {
+      if (Array.isArray(options?.allowOrigins)) return options.allowOrigins;
+      if (Array.isArray(options?.config?.allowOrigins)) return options.config.allowOrigins;
+      try {
+        if (typeof store?.readConfig === 'function') {
+          const cfg = store.readConfig() || {};
+          if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
+        } else if (typeof store?.config === 'function') {
+          const cfg = store.config() || {};
+          if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
+        }
+      } catch { /* ignore */ }
+      return [];
+    }
   
-  3. Do NOT enable credentials: true (no cookies involved in /v1/*; bearer tokens
-     come in Authorization header). credentials: true + origin: '*' would be
-     rejected by browsers anyway.
+  Alternative if you prefer fixing the call site instead: in src/index.js, spread
+  config into options:
+    const app = createApp(store, { ...config, serveRegistry, peerStore, logger });
+  That makes options.allowOrigins reachable at top level. Either fix works — pick
+  one (the middleware fix is safer for future call-site changes).
   
-  Tests to add/verify:
+  ADD TESTS — this is why the previous CORS round shipped broken:
   
-    - curl -i with Origin: http://localhost:5173 → ACAO present
-    - curl -i with Origin: http://evil.example → no ACAO (rejected)
-    - curl -X OPTIONS -H "Origin: http://localhost:5173"
-        -H "Access-Control-Request-Method: POST"
-        -H "Access-Control-Request-Headers: Authorization, Content-Type"
-        http://127.0.0.1:7777/v1/workspaces/smoke/exec
-      → 204 with ACAM, ACAH, ACAO
+  Create test/cors.test.js (or extend an existing supertest-based test file).
+  Use createApp with the SAME options shape that index.js passes (so the test
+  matches real production wiring — that's the bug we hit).
   
-  Do NOT touch: proxy CORS (if it exists, keep it — it works), auth, workspaces,
-  exec, peer federation. Only the CORS policy application.
-> context_files: [aiwb-host-file-0017, aiwb-host-file-0004, aiwb-host-file-0031, aiwb-host-file-0027, aiwb-host-file-0007, aiwb-host-file-0042, aiwb-host-file-0006, aiwb-host-file-0035, aiwb-host-file-0005, aiwb-host-file-0018, aiwb-host-file-0041, aiwb-host-file-0012, aiwb-host-file-0013, aiwb-host-file-0043, aiwb-host-file-0028, aiwb-host-file-0044, aiwb-host-file-0045, aiwb-host-file-0019, aiwb-host-file-0008, aiwb-host-file-0011]
+  Tests:
+  1. GET /.well-known/workbench-host with Origin: http://localhost:5173
+     → response has Access-Control-Allow-Origin: http://localhost:5173
+     → response has Vary: Origin
+  2. GET /.well-known/workbench-host with Origin: http://127.0.0.1:5173
+     → ACAO: http://127.0.0.1:5173
+  3. GET /.well-known/workbench-host with Origin: http://evil.example
+     → no ACAO header
+     → Vary: Origin still present
+  4. OPTIONS /v1/health with Origin: http://localhost:5173,
+     Access-Control-Request-Method: GET,
+     Access-Control-Request-Headers: Authorization
+     → 204 with ACAO=http://localhost:5173, ACAM contains GET, ACAH contains Authorization
+  5. GET /v1/health with Origin: http://evil.example → no ACAO
+  6. GET /v1/health with no Origin header → 200, no ACAO, no Vary (or Vary fine)
+  
+  Run: npm test — all tests must pass.
+  
+  After accept — verify end-to-end:
+    curl -i http://127.0.0.1:7777/.well-known/workbench-host \
+      -H "Origin: http://localhost:5173" | grep -i 'access-control-allow-origin'
+    → expect: Access-Control-Allow-Origin: http://localhost:5173
+  
+  Then from the workbench browser tab (devtools):
+    fetch('http://127.0.0.1:7777/.well-known/workbench-host')
+      .then(r => r.json())
+      .then(d => console.log('host says:', d.protocolVersion))
+    → prints "host says: v1" — no CORS error
+  
+  Do NOT touch: /proxy/* CORS, auth, workspaces, exec, peers, serve.
+> context_files: [aiwb-host-file-0006, aiwb-host-file-0031, aiwb-host-file-0005, aiwb-host-file-0046, aiwb-host-file-0044]
 > last_build_id: ""
 > last_build_status: ""
 
@@ -845,6 +885,20 @@
 ### aiwb-host-file-0045 {aiwb-host-file-0045}
 > type: file
 > path: src/handlers/serve.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0046 {aiwb-host-file-0046}
+> type: file
+> path: src/console/config-io.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0047 {aiwb-host-file-0047}
+> type: file
+> path: test/cors.test.js
 > role: target
 > include: full
 > status: active

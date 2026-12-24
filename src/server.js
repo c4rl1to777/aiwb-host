@@ -5,12 +5,13 @@ import { sessionAuth } from './console/session.js';
 import { ServeRegistry } from './serve-registry.js';
 
 function readAllowOrigins(store, options) {
-  if (Array.isArray(options.allowOrigins)) return options.allowOrigins;
+  if (Array.isArray(options?.allowOrigins)) return options.allowOrigins;
+  if (Array.isArray(options?.config?.allowOrigins)) return options.config.allowOrigins;
   try {
-    if (typeof store.readConfig === 'function') {
+    if (typeof store?.readConfig === 'function') {
       const cfg = store.readConfig() || {};
       if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
-    } else if (typeof store.config === 'function') {
+    } else if (typeof store?.config === 'function') {
       const cfg = store.config() || {};
       if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
     }
