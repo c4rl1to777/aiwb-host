@@ -48,17 +48,30 @@ export function buildRouter(store, registry, options = {}) {
   router.get('/v1/health', makeHealthHandler());
 
   // ── request logging (opt-in via config.logLevel) ─────────────────
-  const logLevel = String(options?.config?.logLevel || options?.logLevel || 'info').toLowerCase();
-  if (logLevel === 'debug' || logLevel === 'trace') {
-    router.use((req, res, next) => {
-      const started = Date.now();
-      res.on('finish', () => {
-        // eslint-disable-next-line no-console
-        console.log(`[aiwb-host] ${req.method} ${req.originalUrl} -> ${res.statusCode} ${Date.now() - started}ms`);
-      });
-      next();
+  // logLevel is re-read per request so `aiwb-host config set logLevel debug`
+  // takes effect without a restart.
+  const readLogLevel = () => {
+    try {
+      if (typeof store?.readConfig === 'function') {
+        const cfg = store.readConfig() || {};
+        if (typeof cfg.logLevel === 'string' && cfg.logLevel.length) return cfg.logLevel.toLowerCase();
+      }
+    } catch { /* ignore */ }
+    return String(options?.config?.logLevel || options?.logLevel || 'info').toLowerCase();
+  };
+  router.use((req, res, next) => {
+    const logLevel = readLogLevel();
+    if (logLevel !== 'debug' && logLevel !== 'trace') return next();
+    const started = Date.now();
+    const bodyKeys = req.body && typeof req.body === 'object' ? Object.keys(req.body) : [];
+    // eslint-disable-next-line no-console
+    console.log(`[aiwb-host] -> ${req.method} ${req.originalUrl} token=${req.token?.id || 'none'} bodyKeys=${JSON.stringify(bodyKeys)}`);
+    res.on('finish', () => {
+      // eslint-disable-next-line no-console
+      console.log(`[aiwb-host] <- ${req.method} ${req.originalUrl} -> ${res.statusCode} ${Date.now() - started}ms`);
     });
-  }
+    next();
+  });
 
   // ── always-on logging for serve + proxy routes ───────────────────
   router.use((req, res, next) => {

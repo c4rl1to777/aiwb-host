@@ -81,7 +81,27 @@ function probeOnce(port, readinessPath, timeoutMs = 1000) {
   });
 }
 
-async function waitForReadiness(port, readinessPath, deadlineMs, isAlive) {
+/**
+ * Best-effort diagnostic: is anything listening on 127.0.0.1:port at all?
+ * Distinguishes "child never bound" from "child bound but readiness path 5xx".
+ */
+function probeTcp(port, timeoutMs = 500) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: '127.0.0.1', port });
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch { /* ignore */ }
+      resolve(result);
+    };
+    sock.setTimeout(timeoutMs, () => finish({ open: false, reason: 'timeout' }));
+    sock.on('connect', () => finish({ open: true }));
+    sock.on('error', (err) => finish({ open: false, reason: err.code || 'error', message: err.message }));
+  });
+}
+
+async function waitForReadiness(port, readinessPath, deadlineMs, isAlive, onAttempt) {
   const deadline = Date.now() + deadlineMs;
   let attempts = 0;
   let lastReason = null;
@@ -95,6 +115,9 @@ async function waitForReadiness(port, readinessPath, deadlineMs, isAlive) {
     if (r.ok) return { ok: true, status: r.status, attempts };
     lastReason = r.reason || null;
     lastMessage = r.message || null;
+    if (typeof onAttempt === 'function') {
+      try { onAttempt({ attempts, reason: lastReason, message: lastMessage }); } catch { /* ignore */ }
+    }
     await new Promise((res) => setTimeout(res, 100));
   }
   return { ok: false, reason: 'timeout', attempts, lastReason, lastMessage };
@@ -199,7 +222,7 @@ export function makeStartServeHandler(store, registry, options = {}) {
     const env = buildEnv(body.env, port);
 
     // eslint-disable-next-line no-console
-    console.log(`[aiwb-host] serve.start ws=${id} cmd=${body.command} args=${JSON.stringify(args)} cwd=${cwdRes.abs} port=${port} readinessPath=${readinessPath} timeoutMs=${readinessTimeoutMs}`);
+    console.log(`[aiwb-host] serve.start ws=${id} cmd=${body.command} args=${JSON.stringify(args)} cwd=${cwdRes.abs} port=${port} readinessPath=${readinessPath} timeoutMs=${readinessTimeoutMs} envKeys=${JSON.stringify(Object.keys(body.env || {}))} PATH=${env.PATH}`);
 
     let child;
     try {
@@ -223,7 +246,7 @@ export function makeStartServeHandler(store, registry, options = {}) {
 
     child.on('error', (err) => {
       // eslint-disable-next-line no-console
-      console.error(`[aiwb-host] serve.start child error ws=${id} cmd=${body.command}:`, err?.message || err);
+      console.error(`[aiwb-host] serve.start child error ws=${id} cmd=${body.command} code=${err?.code || ''} errno=${err?.errno ?? ''} syscall=${err?.syscall || ''}:`, err?.message || err);
       spawnError = err;
       exited = true;
     });
@@ -256,17 +279,32 @@ export function makeStartServeHandler(store, registry, options = {}) {
       // eslint-disable-next-line no-console
       console.warn(`[aiwb-host] serve.start stderr ws=${id} port=${port}: ${s.trimEnd()}`);
     });
+    // Surface spawn-level failures (ENOENT, EACCES) with the command that failed.
+    child.on('spawn', () => {
+      // eslint-disable-next-line no-console
+      console.log(`[aiwb-host] serve.start spawned ws=${id} cmd=${body.command} pid=${child.pid}`);
+    });
 
     const isAlive = () => !exited && isProcessAlive(child.pid);
 
-    const ready = await waitForReadiness(port, readinessPath, readinessTimeoutMs, isAlive);
+    // Log the first few probe failures so a timeout is diagnosable without
+    // turning on debug logging. (e.g. ECONNREFUSED = child never bound.)
+    const MAX_LOGGED_ATTEMPTS = 5;
+    const ready = await waitForReadiness(port, readinessPath, readinessTimeoutMs, isAlive, ({ attempts, reason, message }) => {
+      if (attempts > MAX_LOGGED_ATTEMPTS) return;
+      // eslint-disable-next-line no-console
+      console.log(`[aiwb-host] serve.start probe ws=${id} port=${port} attempt=${attempts} ok=false reason=${reason || 'unknown'}${message ? ' message=' + message : ''}`);
+    });
 
     // eslint-disable-next-line no-console
-    console.log(`[aiwb-host] serve.start readiness ws=${id} port=${port} ok=${ready.ok}${ready.ok ? ' status=' + ready.status : ' reason=' + (ready.reason || 'unknown')} pid=${child.pid ?? 'null'} exited=${exited} exitCode=${exitCode} exitSignal=${exitSignal}`);
+    console.log(`[aiwb-host] serve.start readiness ws=${id} port=${port} ok=${ready.ok}${ready.ok ? ' status=' + ready.status : ' reason=' + (ready.reason || 'unknown')} attempts=${ready.attempts ?? 0} pid=${child.pid ?? 'null'} exited=${exited} exitCode=${exitCode} exitSignal=${exitSignal}`);
 
     if (!ready.ok) {
+      // Was anything listening on the port at all? Tells us whether the child
+      // failed to bind (ECONNREFUSED) or bound but never answered readiness.
+      const tcp = await probeTcp(port);
       // eslint-disable-next-line no-console
-      console.warn(`[aiwb-host] serve.start failed ws=${id} port=${port} reason=${ready.reason || 'unknown'} stdoutTail=${JSON.stringify(stdoutTail.slice(-512))} stderrTail=${JSON.stringify(stderrTail.slice(-512))}`);
+      console.warn(`[aiwb-host] serve.start failed ws=${id} port=${port} reason=${ready.reason || 'unknown'} attempts=${ready.attempts ?? 0} lastReason=${ready.lastReason || 'none'} lastMessage=${JSON.stringify(ready.lastMessage || '')} tcpOpen=${tcp.open}${tcp.open ? '' : ' tcpReason=' + (tcp.reason || 'unknown')} stdoutTail=${JSON.stringify(stdoutTail.slice(-512))} stderrTail=${JSON.stringify(stderrTail.slice(-512))}`);
       // Kill the group and do not register.
       if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
       const diagnostics = {
@@ -279,6 +317,8 @@ export function makeStartServeHandler(store, registry, options = {}) {
         attempts: ready.attempts ?? null,
         lastReason: ready.lastReason ?? null,
         lastMessage: ready.lastMessage ?? null,
+        tcpOpen: tcp.open,
+        tcpReason: tcp.reason ?? null,
         stdoutTail: stdoutTail.slice(-OUTPUT_TAIL_BYTES),
         stderrTail: stderrTail.slice(-OUTPUT_TAIL_BYTES),
       };
@@ -294,9 +334,12 @@ export function makeStartServeHandler(store, registry, options = {}) {
         });
       }
       const lastHint = ready.lastReason ? ` (last probe: ${ready.lastReason}${ready.lastMessage ? ' — ' + ready.lastMessage : ''})` : '';
+      const tcpHint = tcp.open
+        ? ' — port is listening but readiness path did not return <500'
+        : ` — nothing is listening on 127.0.0.1:${port}${tcp.reason ? ' (' + tcp.reason + ')' : ''}`;
       return res.status(504).json({
         error: 'readiness_timeout',
-        detail: `Server did not respond on 127.0.0.1:${port}${readinessPath} within ${readinessTimeoutMs}ms${lastHint}`,
+        detail: `Server did not respond on 127.0.0.1:${port}${readinessPath} within ${readinessTimeoutMs}ms${lastHint}${tcpHint}`,
         diagnostics,
       });
     }

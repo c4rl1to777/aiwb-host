@@ -135,24 +135,26 @@
 > ai_focus: Analyze and troubleshoot and fix
 > response_guidance: ""
 > iteration_goal: |
-  Can you please analyze and advise/fix how to get this to work please:
+  Is there more verbose logging available and if not, can you enable more verbose logging please:
   
   ==
   
-  main.tsx:45 sw:scan posted to wake stale-task scan
-  chat.tsx:608 toolCall appended: probeServeUrl total now: 1
-  (index):1 Access to fetch at 'http://localhost:7777/proxy/smoke/sv_zv8dcN79ODDUvzeL/' from origin 'http://localhost:5173' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource.
-  call.ts:531  GET http://localhost:7777/proxy/smoke/sv_zv8dcN79ODDUvzeL/ net::ERR_FAILED 401 (Unauthorized)
-  (anonymous) @ call.ts:531
-  (anonymous) @ tools.ts:725
-  (anonymous) @ tools.ts:1267
-  (anonymous) @ bridge.ts:391
-  await in (anonymous)
-  (anonymous) @ chat.tsx:673
-  await in (anonymous)
-  (anonymous) @ chat.tsx:746
-  (anonymous) @ chunk-M4R7QUPX.js?v=3e7d2792:137
-  
+  $ [aiwb-host] serve.list ws=smoke count=0
+  [aiwb-host] GET /v1/workspaces/smoke/serve -> 200 31ms
+  [aiwb-host] serve.start request ws=smoke body={"command":"python3","args":["-m","http.server","9090"],"readinessPath":"/"}
+  [aiwb-host] serve.start ws=smoke cmd=python3 args=["-m","http.server","9090"] cwd=/home/user/.aiwb-host/workspaces/smoke/root port=42895 readinessPath=/ timeoutMs=15000
+  [aiwb-host] serve.start readiness ws=smoke port=42895 ok=false reason=timeout pid=18391 exited=false exitCode=null exitSignal=null
+  [aiwb-host] serve.start failed ws=smoke port=42895 reason=timeout stdoutTail="" stderrTail=""
+  [aiwb-host] POST /v1/workspaces/smoke/serve -> 504 15150ms
+  [aiwb-host] serve.start child exit ws=smoke cmd=python3 code=null signal=SIGKILL
+  [aiwb-host] serve.list ws=smoke count=0
+  [aiwb-host] GET /v1/workspaces/smoke/serve -> 200 2ms
+  $
+  $
+  $ aiwb-host  audit tail
+  TS                        OP                 WS     STATUS  DURATION  SUMMARY
+  2026-12-25T13:35:51.256Z  serve.list         smoke  ok      2         ws=smoke
+  2026-12-25T13:35:49.717Z  serve.start        smoke  error   15151     cmd=python3 args=3 ws=smoke port=42895
   
   ==
 > iteration_instructions: ""

@@ -30,8 +30,9 @@ ${errHtml}
     <input type="number" name="port" value="${escapeHtml(config.port)}" min="1" max="65535">
   </label>
   <label>Log level
-    <input type="text" name="logLevel" value="${escapeHtml(config.logLevel)}">
+    <input type="text" name="logLevel" value="${escapeHtml(config.logLevel)}" placeholder="info|debug|trace">
   </label>
+  <p class="muted">Set to <code>debug</code> or <code>trace</code> for per-request logging (applies without restart).</p>
   <label>Allow origins (comma separated)
     <input type="text" name="allowOrigins" value="${escapeHtml((config.allowOrigins || []).join(', '))}">
   </label>
