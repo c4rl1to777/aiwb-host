@@ -135,28 +135,177 @@
 > ai_focus: Analyze and troubleshoot and fix
 > response_guidance: ""
 > iteration_goal: |
-  Is there more verbose logging available and if not, can you enable more verbose logging please:
+  Can you tell what happened here?
+  
+  ==
+  ?
+  hauki
+  Files
+  Sandboxes
+  Browser
+  Settings
+  Tasks
+  + New chat
+  
+  Can you test serving port 909
+  just now
+  Can you test serving port 9091 via the l
+  Can you test serving port 9091 via the localhost 7777 service in workspace smoke?
+  Nothing is running yet  `serve.list` for workspace `smoke` is empty. So there's no port 9091 to probe.
+  
+  To test serving on 9091 I'd need to start a server there first. Want me to call `serve.start` on workspace `smoke` with port 9091? That's a risky operation, so it'll prompt you for confirmation. If you already have something you expected to be running, it may have stopped or been started under a different workspace  let me know and I'll look.
+  args: {
+    "id": "local-7777",
+    "operation": "serve.list",
+    "args": {
+      "workspaceId": "smoke"
+    }
+  }
+  result: {
+    "ok": true,
+    "data": {
+      "services": []
+    }
+  }
+  Approved.
+  The host wants a command to run. What should the server be  e.g. a static file server over the workspace, or something specific? Tell me the command and args and I'll start it.
+  Let's test python3 -m http.serve 9091
+  Waiting on your confirmation to start `python3 -m http.server 9091` in workspace `smoke`  approve and I'll proceed.
+  args: {
+    "id": "local-7777",
+    "operation": "serve.start",
+    "args": {
+      "workspaceId": "smoke",
+      "command": "python3",
+      "args": [
+        "-m",
+        "http.server",
+        "9091"
+      ]
+    }
+  }
+  result: {
+    "ok": true,
+    "data": {
+      "requiresConfirmation": true,
+      "action": "callService",
+      "id": "local-7777",
+      "operation": "serve.start",
+      "args": {
+        "workspaceId": "smoke",
+        "command": "python3",
+        "args": [
+          "-m",
+          "http.server",
+          "9091"
+        ]
+      },
+      "capabilities": [
+        "exec.run",
+        "files.read",
+        "files.write",
+        "files.delete",
+        "files.mkdir",
+        "files.list",
+        "serve.start",
+        "serve.list",
+        "serve.
+  Approved
+  Serving works  but not on 9091.
+  
+  **What happened:**
+  - `python3 -m http.server 9091` failed because the host assigns its own port (45471 that attempt) and probes *that*. Hardcoding 9091 made the server listen where the host wasn't looking ? readiness timeout, process killed.
+  - Retried with `sh -c 'exec python3 -m http.server "${PORT:-${SERVE_PORT:-9091}}" --bind 127.0.0.1'` so the server binds whatever port the host hands it. That worked.
+  
+  **Result:**
+  - Serve is live: serveId `sv_ZvWXjxRF1m3j5vW7`, host-assigned port **40791**
+  - `http://localhost:40791/` ? **not reachable** from your browser (host is on a different machine)
+  - Proxy route ? **200 OK**: `http://localhost:7777/proxy/smoke/sv_ZvWXjxRF1m3j5vW7/`
+  
+  So use the proxy URL, not localhost:40791. And note you can't pin a specific port like 9091 through this host  it always assigns one. Want me to stop the server, or leave it running?
+  args: {
+    "id": "local-7777",
+    "operation": "serve.start",
+    "args": {
+      "workspaceId": "smoke",
+      "command": "python3",
+      "args": [
+        "-m",
+        "http.server",
+        "9091"
+      ]
+    },
+    "approved": true
+  }
+  result: {
+    "ok": false,
+    "error": "HTTP 504 (Server did not respond on 127.0.0.1:45471/ within 15000ms (last probe: ECONNREFUSED  connect ECONNREFUSED 127.0.0.1:45471)  nothing is listening on 127.0.0.1:45471 (ECONNREFUSED)): {\"error\":\"readiness_timeout\",\"detail\":\"Server did not respond on 127.0.0.1:45471/ within 15000ms (last probe: ECONNREFUSED  connect ECONNREFUSED 127.0.0.1:45471)  nothing is listening on 127.0.0.1:45471 (ECONNREFUSED)\",\"diagnostics\":{\"port\":45471,\"readinessPath\"
+  args: {
+    "id": "local-7777",
+    "operation": "serve.start",
+    "args": {
+      "workspaceId": "smoke",
+      "command": "sh",
+      "args": [
+        "-c",
+        "exec python3 -m http.server \"${PORT:-${SERVE_PORT:-9091}}\" --bind 127.0.0.1"
+      ]
+    },
+    "approved": true
+  }
+  result: {
+    "ok": true,
+    "data": {
+      "serveId": "sv_ZvWXjxRF1m3j5vW7",
+      "port": 40791,
+      "proxyUrl": "/proxy/smoke/sv_ZvWXjxRF1m3j5vW7/",
+      "pid": 18442,
+      "startedAt": "2026-12-25T13:45:18.146Z"
+    }
+  }
+  args: {
+    "id": "local-7777",
+    "workspaceId": "smoke",
+    "port": 40791,
+    "path": "/"
+  }
+  result: {
+    "ok": true,
+    "data": {
+      "ok": true,
+      "status": 200,
+      "url": "http://localhost:7777/proxy/smoke/sv_ZvWXjxRF1m3j5vW7/",
+      "serveId": "sv_ZvWXjxRF1m3j5vW7",
+      "durationMs": 57
+    }
+  }
+  ? Latest
+  Message (Enter to send, Shift+Enter for newline)
+  
+  Send
+  status: ping pending
+  ==
+  
+  Why did 9091 timeout and fail and how can we get this to work on first go?
   
   ==
   
-  $ [aiwb-host] serve.list ws=smoke count=0
-  [aiwb-host] GET /v1/workspaces/smoke/serve -> 200 31ms
-  [aiwb-host] serve.start request ws=smoke body={"command":"python3","args":["-m","http.server","9090"],"readinessPath":"/"}
-  [aiwb-host] serve.start ws=smoke cmd=python3 args=["-m","http.server","9090"] cwd=/home/user/.aiwb-host/workspaces/smoke/root port=42895 readinessPath=/ timeoutMs=15000
-  [aiwb-host] serve.start readiness ws=smoke port=42895 ok=false reason=timeout pid=18391 exited=false exitCode=null exitSignal=null
-  [aiwb-host] serve.start failed ws=smoke port=42895 reason=timeout stdoutTail="" stderrTail=""
-  [aiwb-host] POST /v1/workspaces/smoke/serve -> 504 15150ms
-  [aiwb-host] serve.start child exit ws=smoke cmd=python3 code=null signal=SIGKILL
-  [aiwb-host] serve.list ws=smoke count=0
-  [aiwb-host] GET /v1/workspaces/smoke/serve -> 200 2ms
-  $
-  $
-  $ aiwb-host  audit tail
-  TS                        OP                 WS     STATUS  DURATION  SUMMARY
-  2026-12-25T13:35:51.256Z  serve.list         smoke  ok      2         ws=smoke
-  2026-12-25T13:35:49.717Z  serve.start        smoke  error   15151     cmd=python3 args=3 ws=smoke port=42895
+  [aiwb-host] serve.start ws=smoke cmd=python3 args=["-m","http.server","9091"] cwd=/home/user/.aiwb-host/workspaces/smoke/root port=45471 readinessPath=/ timeoutMs=15000 envKeys=[] PATH=/home/user/.nvm/versions/node/v26.15.1/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games                                         [aiwb-host] serve.start spawned ws=smoke cmd=python3 pid=18437   [aiwb-host] serve.start probe ws=smoke port=45471 attempt=1 ok=false reason=ECONNREFUSED message=connect ECONNREFUSED 127.0.0.1:45471                                                              [aiwb-host] serve.start probe ws=smoke port=45471 attempt=2 ok=false reason=ECONNREFUSED message=connect ECONNREFUSED 127.0.0.1:45471                                                              [aiwb-host] serve.start probe ws=smoke port=45471 attempt=3 ok=false reason=ECONNREFUSED message=connect ECONNREFUSED 127.0.0.1:45471                                                              [aiwb-host] serve.start probe ws=smoke port=45471 attempt=4 ok=false reason=ECONNREFUSED message=connect ECONNREFUSED 127.0.0.1:45471                                                              [aiwb-host] serve.start probe ws=smoke port=45471 attempt=5 ok=false reason=ECONNREFUSED message=connect ECONNREFUSED 127.0.0.1:45471                                                              [aiwb-host] serve.start readiness ws=smoke port=45471 ok=false reason=timeout attempts=148 pid=18437 exited=false exitCode=null exitSignal=null                                                    [aiwb-host] serve.start failed ws=smoke port=45471 reason=timeout attempts=148 lastReason=ECONNREFUSED lastMessage="connect ECONNREFUSED 127.0.0.1:45471" tcpOpen=false tcpReason=ECONNREFUSED stdoutTail="" stderrTail=""                                          [aiwb-host] POST /v1/workspaces/smoke/serve -> 504 15387ms       [aiwb-host] serve.start child exit ws=smoke cmd=python3 code=null signal=SIGKILL                                                  [aiwb-host] serve.list ws=smoke count=0                          [aiwb-host] GET /v1/workspaces/smoke/serve -> 200 2ms            [aiwb-host] serve.start request ws=smoke body={"command":"sh","args":["-c","exec python3 -m http.server \"${PORT:-${SERVE_PORT:-9091}}\" --bind 127.0.0.1"],"readinessPath":"/"}                   [aiwb-host] serve.start ws=smoke cmd=sh args=["-c","exec python3 -m http.server \"${PORT:-${SERVE_PORT:-9091}}\" --bind 127.0.0.1"] cwd=/home/user/.aiwb-host/workspaces/smoke/root port=40791 readinessPath=/ timeoutMs=15000 envKeys=[] PATH=/home/user/.nvm/versions/node/v26.15.1/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games                                                    [aiwb-host] serve.start spawned ws=smoke cmd=sh pid=18442        [aiwb-host] serve.start probe ws=smoke port=40791 attempt=1 ok=false reason=ECONNREFUSED message=connect ECONNREFUSED 127.0.0.1:40791                                                              [aiwb-host] serve.start stderr ws=smoke port=40791: 127.0.0.1 - - [25/Dec/2026 15:45:18] "GET / HTTP/1.1" 200 -                   [aiwb-host] serve.start readiness ws=smoke port=40791 ok=true status=200 attempts=2 pid=18442 exited=false exitCode=null exitSignal=null                                                           [aiwb-host] serve.start bind-check ws=smoke port=40791 checked=true loopbackOnly=true                                             [aiwb-host] serve.start ok ws=smoke serveId=sv_ZvWXjxRF1m3j5vW7 port=40791 pid=18442                                              [aiwb-host] POST /v1/workspaces/smoke/serve -> 201 250ms         [aiwb-host] serve.start stderr ws=smoke port=40791: 127.0.0.1 - - [25/Dec/2026 15:45:19] "GET / HTTP/1.1" 200 -                   [aiwb-host] serve.list ws=smoke count=1
+  [aiwb-host] GET /v1/workspaces/smoke/serve -> 200 2ms            [aiwb-host] OPTIONS /proxy/smoke/sv_ZvWXjxRF1m3j5vW7/ -> 204 3ms [aiwb-host] serve.start stderr ws=smoke port=40791: 127.0.0.1 - - [25/Dec/2026 15:45:20] "GET / HTTP/1.1" 200 -                   [aiwb-host] GET /proxy/smoke/sv_ZvWXjxRF1m3j5vW7/ -> 200 7ms     $
+  
   
   ==
+  
+  
+  ==
+  
+  Running manually on same hosr:
+  
+  $ python3 -m http.server 9090                                    Serving HTTP on 0.0.0.0 port 9090 (http://0.0.0.0:9090/) ...     ^C                                                               Keyboard interrupt received, exiting.                            $
+  
+  ==
+  
+  Why did it timeout from the aiwb-host route?
 > iteration_instructions: ""
 > context_files: [aiwb-host-file-0006, aiwb-host-file-0031, aiwb-host-file-0005, aiwb-host-file-0046, aiwb-host-file-0044, aiwb-host-file-0018, aiwb-host-file-0041, aiwb-host-file-0012, aiwb-host-file-0013, aiwb-host-file-0043, aiwb-host-file-0028, aiwb-host-file-0045, aiwb-host-file-0019, aiwb-host-file-0008, aiwb-host-file-0048, aiwb-host-file-0023, aiwb-host-file-0024, aiwb-host-file-0029, aiwb-host-file-0049, aiwb-host-file-0050, aiwb-host-file-0025, aiwb-host-file-0017, aiwb-host-file-0004, aiwb-host-file-0027, aiwb-host-file-0007, aiwb-host-file-0042, aiwb-host-file-0035, aiwb-host-file-0032, aiwb-host-file-0033, aiwb-host-file-0051, aiwb-host-file-0052, aiwb-host-file-0040, aiwb-host-file-0053, aiwb-host-file-0054, aiwb-host-file-0034, aiwb-host-file-0038, aiwb-host-file-0039]
 > last_build_id: ""

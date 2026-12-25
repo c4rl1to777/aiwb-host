@@ -39,6 +39,26 @@ function buildEnv(callerEnv, port) {
   return merged;
 }
 
+/**
+ * Best-effort scan of argv for a bare port number (e.g. `http.server 9091`,
+ * `--port 9091`, `-p 9091`). Returns the first plausible port found, or null.
+ * Used only to emit a diagnostic warning — never to override the host port.
+ */
+function findHardcodedPort(args) {
+  if (!Array.isArray(args)) return null;
+  const isPort = (s) => /^\d{2,5}$/.test(s) && Number(s) >= 1 && Number(s) <= 65535;
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    if (isPort(a)) return Number(a);
+    const m = /^(?:--port|-p)=(\d{2,5})$/.exec(a);
+    if (m) return Number(m[1]);
+    if ((a === '--port' || a === '-p') && i + 1 < args.length && isPort(String(args[i + 1]))) {
+      return Number(args[i + 1]);
+    }
+  }
+  return null;
+}
+
 function pickFreePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -206,23 +226,36 @@ export function makeStartServeHandler(store, registry, options = {}) {
       return res.status(403).json({ error: 'forbidden', detail: 'cwd rejected' });
     }
 
+    // The host ALWAYS assigns the port. A caller-supplied `port` is ignored
+    // (and logged) because the readiness probe and the proxy both target the
+    // host-assigned port — a server that hardcodes its own port will bind
+    // somewhere the host never looks, and readiness will time out.
     let port;
-    if (Number.isInteger(body.port) && body.port > 0 && body.port < 65536) {
-      port = body.port;
-    } else {
-      try {
-        port = await pickFreePort();
-      } catch (err) {
-        // eslint-disable-next-line no-console
-        console.error(`[aiwb-host] serve.start pickFreePort failed ws=${id}:`, err?.stack || err);
-        return res.status(500).json({ error: 'internal_error', detail: err.message });
-      }
+    try {
+      port = await pickFreePort();
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error(`[aiwb-host] serve.start pickFreePort failed ws=${id}:`, err?.stack || err);
+      return res.status(500).json({ error: 'internal_error', detail: err.message });
+    }
+    if (body.port !== undefined && body.port !== null) {
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] serve.start ignoring caller-supplied port=${JSON.stringify(body.port)} ws=${id}; host assigned port=${port}. The server must bind $PORT (or ${port}).`);
     }
 
     const env = buildEnv(body.env, port);
 
     // eslint-disable-next-line no-console
     console.log(`[aiwb-host] serve.start ws=${id} cmd=${body.command} args=${JSON.stringify(args)} cwd=${cwdRes.abs} port=${port} readinessPath=${readinessPath} timeoutMs=${readinessTimeoutMs} envKeys=${JSON.stringify(Object.keys(body.env || {}))} PATH=${env.PATH}`);
+
+    // Warn early if the command line appears to hardcode a port that differs
+    // from the host-assigned one. This is the #1 cause of readiness timeouts:
+    // the child binds 9091 while the host probes 45471.
+    const hardcodedPort = findHardcodedPort(args);
+    if (hardcodedPort !== null && hardcodedPort !== port) {
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] serve.start WARNING ws=${id}: args appear to hardcode port ${hardcodedPort} but the host assigned ${port}. The server will bind ${hardcodedPort} and readiness will fail. Use $PORT (e.g. sh -c 'exec <cmd> --port "$PORT"') instead.`);
+    }
 
     let child;
     try {
@@ -337,10 +370,14 @@ export function makeStartServeHandler(store, registry, options = {}) {
       const tcpHint = tcp.open
         ? ' — port is listening but readiness path did not return <500'
         : ` — nothing is listening on 127.0.0.1:${port}${tcp.reason ? ' (' + tcp.reason + ')' : ''}`;
+      const hardcoded = findHardcodedPort(args);
+      const portHint = hardcoded !== null && hardcoded !== port
+        ? ` — args hardcode port ${hardcoded} but the host assigned ${port}; the server must bind $PORT`
+        : '';
       return res.status(504).json({
         error: 'readiness_timeout',
-        detail: `Server did not respond on 127.0.0.1:${port}${readinessPath} within ${readinessTimeoutMs}ms${lastHint}${tcpHint}`,
-        diagnostics,
+        detail: `Server did not respond on 127.0.0.1:${port}${readinessPath} within ${readinessTimeoutMs}ms${lastHint}${tcpHint}${portHint}`,
+        diagnostics: { ...diagnostics, hardcodedPort: hardcoded },
       });
     }
 
@@ -391,6 +428,9 @@ export function makeStartServeHandler(store, registry, options = {}) {
       proxyUrl: `/proxy/${encodeURIComponent(id)}/${encodeURIComponent(serveId)}/`,
       pid: child.pid,
       startedAt: record.startedAt,
+      // The host always assigns the port; the server must bind $PORT.
+      // Callers that passed `port` had it ignored.
+      portAssignedByHost: true,
     });
   };
 }
