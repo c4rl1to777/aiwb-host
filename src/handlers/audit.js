@@ -14,6 +14,7 @@ export function makeQueryAuditHandler(store) {
     if (typeof q.op === 'string' && q.op.length) filters.op = q.op;
     if (typeof q.tokenId === 'string' && q.tokenId.length) filters.tokenId = q.tokenId;
     if (typeof q.source === 'string' && q.source.length) filters.source = q.source;
+    if (typeof q.status === 'string' && q.status.length) filters.status = q.status;
     if (q.limit !== undefined) {
       const n = Number(q.limit);
       if (Number.isFinite(n)) filters.limit = n;

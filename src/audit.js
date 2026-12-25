@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 export const AUDIT_MAX_SUMMARY = 200;
+export const AUDIT_MAX_DETAIL = 4000;
 
 export function generateAuditId() {
   return 'aud_' + crypto.randomBytes(8).toString('hex');
@@ -27,6 +28,13 @@ export function truncateSummary(value) {
   return s.slice(0, AUDIT_MAX_SUMMARY);
 }
 
+export function truncateDetail(value) {
+  if (value === undefined || value === null) return '';
+  const s = typeof value === 'string' ? value : String(value);
+  if (s.length <= AUDIT_MAX_DETAIL) return s;
+  return s.slice(0, AUDIT_MAX_DETAIL);
+}
+
 /**
  * Append one audit entry to the daily JSONL file.
  * Returns the entry that was written.
@@ -45,6 +53,12 @@ export function writeAuditEntry(workRoot, entry) {
     durationMs: Number.isFinite(entry.durationMs) ? entry.durationMs : 0,
     status: entry.status === 'error' ? 'error' : 'ok',
   };
+  if (entry.detail !== undefined && entry.detail !== null && entry.detail !== '') {
+    record.detail = truncateDetail(entry.detail);
+  }
+  if (entry.error !== undefined && entry.error !== null && entry.error !== '') {
+    record.error = truncateSummary(entry.error);
+  }
   const file = auditFileForDate(workRoot, ts);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.appendFileSync(file, JSON.stringify(record) + '\n', 'utf8');
@@ -116,6 +130,7 @@ export function queryAudit(workRoot, filters = {}) {
       if (filters.op && e.op !== filters.op) continue;
       if (filters.tokenId && e.tokenId !== filters.tokenId) continue;
       if (filters.source && e.source !== filters.source) continue;
+      if (filters.status && e.status !== filters.status) continue;
       const tsMs = new Date(e.ts).getTime();
       if (sinceMs !== null && !Number.isNaN(sinceMs) && tsMs < sinceMs) continue;
       if (untilMs !== null && !Number.isNaN(untilMs) && tsMs > untilMs) continue;
@@ -151,6 +166,9 @@ export function auditLog(store, opResolver) {
       if (!op) return;
       const summary = req.auditSummary || {};
       const status = res.statusCode >= 400 ? 'error' : 'ok';
+      let detail = summary.detail;
+      if (detail === undefined && req.auditDetail !== undefined) detail = req.auditDetail;
+      if (detail === undefined && req.auditError !== undefined) detail = req.auditError;
       try {
         writeAuditEntry(store.workRoot, {
           op,
@@ -159,6 +177,8 @@ export function auditLog(store, opResolver) {
           source: req.auditSource || 'workbench',
           argsSummary: summary.argsSummary ?? '',
           resultSummary: summary.resultSummary ?? '',
+          detail: detail === undefined ? undefined : (typeof detail === 'string' ? detail : JSON.stringify(detail)),
+          error: req.auditError ?? summary.error,
           durationMs: Date.now() - started,
           status,
         });

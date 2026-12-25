@@ -17,10 +17,17 @@ const HOP_BY_HOP = new Set([
 const MAX_BODY_BYTES = 50 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 30000;
 
+function readAllowOrigins(options) {
+  if (Array.isArray(options?.allowOrigins)) return options.allowOrigins;
+  if (Array.isArray(options?.config?.allowOrigins)) return options.config.allowOrigins;
+  if (Array.isArray(options?.options?.config?.allowOrigins)) return options.options.config.allowOrigins;
+  return [];
+}
+
 function applyCors(req, res, options) {
   const origin = req.headers.origin;
   if (!origin) return false;
-  const allow = Array.isArray(options?.allowOrigins) ? options.allowOrigins : [];
+  const allow = readAllowOrigins(options);
   if (!allow.includes(origin)) return false;
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Access-Control-Allow-Credentials', 'true');

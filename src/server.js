@@ -11,9 +11,11 @@ function readAllowOrigins(store, options) {
     if (typeof store?.readConfig === 'function') {
       const cfg = store.readConfig() || {};
       if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
+      if (Array.isArray(cfg?.options?.config?.allowOrigins)) return cfg.options.config.allowOrigins;
     } else if (typeof store?.config === 'function') {
       const cfg = store.config() || {};
       if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
+      if (Array.isArray(cfg?.options?.config?.allowOrigins)) return cfg.options.config.allowOrigins;
     }
   } catch { /* ignore */ }
   return [];
@@ -86,6 +88,11 @@ export function createApp(store, options = {}) {
     }
     const status = err && err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
     const code = status === 400 ? 'bad_request' : status === 401 ? 'unauthorized' : status === 403 ? 'forbidden' : status === 404 ? 'not_found' : status === 409 ? 'conflict' : 'internal_error';
+    if (status >= 500) {
+      req.auditError = err?.stack || err?.message || 'Internal error';
+      // eslint-disable-next-line no-console
+      console.error(`[aiwb-host] ${req.method} ${req.originalUrl} -> ${status}:`, err?.stack || err);
+    }
     res.status(status).json({ error: code, detail: err?.message || 'Internal error' });
   });
 

@@ -11,6 +11,7 @@ export const DEFAULT_CONFIG = {
   peerPolicy: { autoAccept: false, allowList: [] },
   allowOrigins: ['http://localhost:5173'],
   logLevel: 'info',
+  auditDetail: true,
 };
 
 export function configPath(workRoot) {

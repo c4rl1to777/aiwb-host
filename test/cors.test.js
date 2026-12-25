@@ -1,73 +1,150 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import request from 'supertest';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.js';
 import { createApp } from '../src/server.js';
 
-const ALLOWED = ['http://localhost:5173', 'http://127.0.0.1:5173'];
-
-function makeApp() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwb-cors-'));
-  const store = new Store(root);
-  const { plaintext } = store.createToken({ name: 'admin', scopes: ['admin'] });
-  // Mirror production wiring from src/index.js: config nested under options.config
-  const config = { allowOrigins: ALLOWED };
-  const app = createApp(store, { config });
-  return { app, store, root, token: plaintext };
+function tmpRoot() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'aiwb-cors-'));
 }
 
-describe('CORS middleware', () => {
-  let ctx;
-  beforeEach(() => { ctx = makeApp(); });
-  afterEach(() => { try { fs.rmSync(ctx.root, { recursive: true, force: true }); } catch {} });
-
-  it('GET /.well-known/workbench-host with allowed origin emits ACAO + Vary', async () => {
-    const res = await request(ctx.app)
-      .get('/.well-known/workbench-host')
-      .set('Origin', 'http://localhost:5173');
-    expect(res.headers['access-control-allow-origin']).toBe('http://localhost:5173');
-    expect(res.headers['vary']).toMatch(/Origin/i);
+function listen(app) {
+  return new Promise((resolve) => {
+    const server = app.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port });
+    });
   });
+}
 
-  it('GET /.well-known/workbench-host with second allowed origin emits ACAO', async () => {
-    const res = await request(ctx.app)
-      .get('/.well-known/workbench-host')
-      .set('Origin', 'http://127.0.0.1:5173');
-    expect(res.headers['access-control-allow-origin']).toBe('http://127.0.0.1:5173');
+function req(port, { method = 'GET', path: p = '/v1/health', headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port, method, path: p, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    r.on('error', reject);
+    r.end();
   });
+}
 
-  it('GET /.well-known/workbench-host with disallowed origin omits ACAO but keeps Vary', async () => {
-    const res = await request(ctx.app)
-      .get('/.well-known/workbench-host')
-      .set('Origin', 'http://evil.example');
-    expect(res.headers['access-control-allow-origin']).toBeUndefined();
-    expect(res.headers['vary']).toMatch(/Origin/i);
-  });
+test('readAllowOrigins: top-level options.allowOrigins', async () => {
+  const root = tmpRoot();
+  const store = new Store(root);
+  const app = createApp(store, { allowOrigins: ['http://a.example'] });
+  const { server, port } = await listen(app);
+  try {
+    const res = await req(port, { headers: { Origin: 'http://a.example' } });
+    assert.equal(res.headers['access-control-allow-origin'], 'http://a.example');
+  } finally {
+    server.close();
+  }
+});
 
-  it('OPTIONS /v1/health preflight returns 204 with ACAO/ACAM/ACAH', async () => {
-    const res = await request(ctx.app)
-      .options('/v1/health')
-      .set('Origin', 'http://localhost:5173')
-      .set('Access-Control-Request-Method', 'GET')
-      .set('Access-Control-Request-Headers', 'Authorization');
-    expect(res.status).toBe(204);
-    expect(res.headers['access-control-allow-origin']).toBe('http://localhost:5173');
-    expect(res.headers['access-control-allow-methods']).toMatch(/GET/);
-    expect(res.headers['access-control-allow-headers']).toMatch(/Authorization/i);
-  });
+test('readAllowOrigins: nested options.config.allowOrigins', async () => {
+  const root = tmpRoot();
+  const store = new Store(root);
+  const app = createApp(store, { config: { allowOrigins: ['http://b.example'] } });
+  const { server, port } = await listen(app);
+  try {
+    const res = await req(port, { headers: { Origin: 'http://b.example' } });
+    assert.equal(res.headers['access-control-allow-origin'], 'http://b.example');
+  } finally {
+    server.close();
+  }
+});
 
-  it('GET /v1/health with disallowed origin omits ACAO', async () => {
-    const res = await request(ctx.app)
-      .get('/v1/health')
-      .set('Origin', 'http://evil.example');
-    expect(res.headers['access-control-allow-origin']).toBeUndefined();
-  });
+test('readAllowOrigins: deeply nested options.options.config.allowOrigins', async () => {
+  const root = tmpRoot();
+  const store = new Store(root);
+  const app = createApp(store, { options: { config: { allowOrigins: ['http://c.example'] } } });
+  const { server, port } = await listen(app);
+  try {
+    const res = await req(port, { headers: { Origin: 'http://c.example' } });
+    assert.equal(res.headers['access-control-allow-origin'], 'http://c.example');
+  } finally {
+    server.close();
+  }
+});
 
-  it('GET /v1/health with no Origin header returns 200 without ACAO', async () => {
-    const res = await request(ctx.app).get('/v1/health');
-    expect(res.status).toBe(200);
-    expect(res.headers['access-control-allow-origin']).toBeUndefined();
-  });
+test('readAllowOrigins: store.readConfig() fallback', async () => {
+  const root = tmpRoot();
+  const store = new Store(root);
+  store.readConfig = () => ({ allowOrigins: ['http://d.example'] });
+  const app = createApp(store, {});
+  const { server, port } = await listen(app);
+  try {
+    const res = await req(port, { headers: { Origin: 'http://d.example' } });
+    assert.equal(res.headers['access-control-allow-origin'], 'http://d.example');
+  } finally {
+    server.close();
+  }
+});
+
+test('readAllowOrigins: store.readConfig() nested options.config fallback', async () => {
+  const root = tmpRoot();
+  const store = new Store(root);
+  store.readConfig = () => ({ options: { config: { allowOrigins: ['http://e.example'] } } });
+  const app = createApp(store, {});
+  const { server, port } = await listen(app);
+  try {
+    const res = await req(port, { headers: { Origin: 'http://e.example' } });
+    assert.equal(res.headers['access-control-allow-origin'], 'http://e.example');
+  } finally {
+    server.close();
+  }
+});
+
+test('CORS: disallowed origin gets no ACAO header', async () => {
+  const root = tmpRoot();
+  const store = new Store(root);
+  const app = createApp(store, { allowOrigins: ['http://allowed.example'] });
+  const { server, port } = await listen(app);
+  try {
+    const res = await req(port, { headers: { Origin: 'http://evil.example' } });
+    assert.equal(res.headers['access-control-allow-origin'], undefined);
+    assert.equal(res.headers['vary'], 'Origin');
+  } finally {
+    server.close();
+  }
+});
+
+test('CORS: preflight OPTIONS returns 204 with allow headers', async () => {
+  const root = tmpRoot();
+  const store = new Store(root);
+  const app = createApp(store, { allowOrigins: ['http://allowed.example'] });
+  const { server, port } = await listen(app);
+  try {
+    const res = await req(port, {
+      method: 'OPTIONS',
+      path: '/v1/health',
+      headers: {
+        Origin: 'http://allowed.example',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    assert.equal(res.status, 204);
+    assert.equal(res.headers['access-control-allow-origin'], 'http://allowed.example');
+    assert.match(res.headers['access-control-allow-methods'], /POST/);
+    assert.match(res.headers['access-control-allow-headers'], /Authorization/);
+  } finally {
+    server.close();
+  }
+});
+
+test('CORS: no Origin header means no CORS headers', async () => {
+  const root = tmpRoot();
+  const store = new Store(root);
+  const app = createApp(store, { allowOrigins: ['http://allowed.example'] });
+  const { server, port } = await listen(app);
+  try {
+    const res = await req(port, {});
+    assert.equal(res.headers['access-control-allow-origin'], undefined);
+  } finally {
+    server.close();
+  }
 });

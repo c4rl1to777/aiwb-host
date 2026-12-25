@@ -23,6 +23,15 @@ function rowOf(e) {
 
 const HEADERS = ['TS', 'OP', 'WS', 'STATUS', 'DURATION', 'SUMMARY'];
 
+function detailOf(e) {
+  const parts = [];
+  if (e.argsSummary) parts.push(`args: ${e.argsSummary}`);
+  if (e.resultSummary) parts.push(`result: ${e.resultSummary}`);
+  if (e.error) parts.push(`error: ${e.error}`);
+  if (e.detail) parts.push(`detail: ${e.detail}`);
+  return parts.join('\n  ');
+}
+
 export async function run(argv) {
   const sub = argv[0];
   if (sub === 'tail') return tail(argv.slice(1));
@@ -37,22 +46,42 @@ async function tail(argv) {
       follow: { type: 'boolean', short: 'f', default: false },
       n: { type: 'string', default: '20' },
       json: { type: 'boolean', default: false },
+      verbose: { type: 'boolean', short: 'v', default: false },
+      op: { type: 'string' },
+      workspace: { type: 'string' },
+      status: { type: 'string' },
     },
     allowPositionals: true,
   });
   const limit = Math.max(1, Number(values.n) || 20);
+  const query = new URLSearchParams();
+  query.set('limit', String(limit));
+  if (values.op) query.set('op', values.op);
+  if (values.workspace) query.set('workspaceId', values.workspace);
+  if (values.status) query.set('status', values.status);
+  const queryStr = query.toString();
 
   const fetchEntries = async () => {
-    const data = await request('GET', `/v1/audit?limit=${limit}`);
+    const data = await request('GET', `/v1/audit?${queryStr}`);
     return Array.isArray(data?.entries) ? data.entries : [];
   };
 
+  const printEntries = (list) => {
+    if (values.json) {
+      process.stdout.write(JSON.stringify(list, null, 2) + '\n');
+      return;
+    }
+    process.stdout.write(table(list.map(rowOf), HEADERS));
+    if (values.verbose) {
+      for (const e of list) {
+        const d = detailOf(e);
+        if (d) process.stdout.write(`\n[${e.id || e.ts}] ${e.op}\n  ${d}\n`);
+      }
+    }
+  };
+
   const entries = await fetchEntries();
-  if (values.json) {
-    process.stdout.write(JSON.stringify(entries, null, 2) + '\n');
-  } else {
-    process.stdout.write(table(entries.map(rowOf), HEADERS));
-  }
+  printEntries(entries);
 
   if (!values.follow) return 0;
 
@@ -77,11 +106,7 @@ async function tail(argv) {
         const newer = fresh.filter((e) => new Date(e.ts).getTime() > new Date(lastTs).getTime());
         if (newer.length > 0) {
           lastTs = newer[0].ts;
-          if (values.json) {
-            process.stdout.write(JSON.stringify(newer, null, 2) + '\n');
-          } else {
-            process.stdout.write(table(newer.map(rowOf), HEADERS));
-          }
+          printEntries(newer);
         }
       } catch (err) {
         process.stderr.write(`${err?.message || err}\n`);

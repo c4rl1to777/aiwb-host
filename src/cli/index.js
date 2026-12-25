@@ -20,7 +20,7 @@ Usage:
   aiwb-host workspace list [--json]
   aiwb-host peer invite [--name <name>] [--caps <c,c>] [--ttl <sec>] [--json]
   aiwb-host peer list [--json]
-  aiwb-host audit tail [-f] [-n <N>] [--json]
+  aiwb-host audit tail [-f] [-n <N>] [--json] [-v] [--op <op>] [--workspace <id>] [--status <ok|error>]
   aiwb-host config get [<key>]
   aiwb-host config set <key> <value>
   aiwb-host install-service

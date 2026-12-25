@@ -210,9 +210,17 @@ export function makeStartServeHandler(store, registry, options = {}) {
       exitSignal = signal;
     });
 
-    // Drain pipes so the child doesn't block on a full buffer.
-    child.stdout?.on('data', () => {});
-    child.stderr?.on('data', () => {});
+    // Drain pipes so the child doesn't block on a full buffer, and keep a
+    // bounded tail of output for diagnostics when readiness fails.
+    const OUTPUT_TAIL_BYTES = 4096;
+    let stdoutTail = '';
+    let stderrTail = '';
+    const appendTail = (cur, chunk) => {
+      const next = cur + chunk;
+      return next.length > OUTPUT_TAIL_BYTES ? next.slice(next.length - OUTPUT_TAIL_BYTES) : next;
+    };
+    child.stdout?.on('data', (d) => { stdoutTail = appendTail(stdoutTail, d.toString('utf8')); });
+    child.stderr?.on('data', (d) => { stderrTail = appendTail(stderrTail, d.toString('utf8')); });
 
     const isAlive = () => !exited && isProcessAlive(child.pid);
 
@@ -221,15 +229,31 @@ export function makeStartServeHandler(store, registry, options = {}) {
     if (!ready.ok) {
       // Kill the group and do not register.
       if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
+      const diagnostics = {
+        port,
+        readinessPath,
+        readinessTimeoutMs,
+        pid: child.pid ?? null,
+        exitCode,
+        exitSignal,
+        stdoutTail: stdoutTail.slice(-OUTPUT_TAIL_BYTES),
+        stderrTail: stderrTail.slice(-OUTPUT_TAIL_BYTES),
+      };
+      req.auditSummary = {
+        argsSummary: `cmd=${body.command} args=${args.length} ws=${id} port=${port}`,
+        resultSummary: `failed reason=${ready.reason || 'unknown'}${exitCode !== null ? ' exit=' + exitCode : ''}${exitSignal ? ' signal=' + exitSignal : ''}`,
+      };
       if (ready.reason === 'process_exited' || spawnError) {
         return res.status(400).json({
           error: 'serve_failed',
           detail: spawnError ? spawnError.message : `process exited before ready (code=${exitCode} signal=${exitSignal})`,
+          diagnostics,
         });
       }
       return res.status(504).json({
         error: 'readiness_timeout',
         detail: `Server did not respond on 127.0.0.1:${port}${readinessPath} within ${readinessTimeoutMs}ms`,
+        diagnostics,
       });
     }
 
@@ -238,9 +262,14 @@ export function makeStartServeHandler(store, registry, options = {}) {
       const check = checkBindAddress(port);
       if (check.checked && !check.loopbackOnly) {
         if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
+        req.auditSummary = {
+          argsSummary: `cmd=${body.command} args=${args.length} ws=${id} port=${port}`,
+          resultSummary: 'failed reason=bind_not_loopback',
+        };
         return res.status(400).json({
           error: 'bind_not_loopback',
           detail: `Server bound to a non-loopback address on port ${port}`,
+          diagnostics: { port, raw: check.raw },
         });
       }
     }
@@ -260,8 +289,8 @@ export function makeStartServeHandler(store, registry, options = {}) {
     registry.add(record);
 
     req.auditSummary = {
-      argsSummary: `cmd=${body.command} args=${args.length} ws=${id}`,
-      resultSummary: `serveId=${serveId} port=${port}`,
+      argsSummary: `cmd=${body.command} args=${args.length} ws=${id} port=${port}`,
+      resultSummary: `serveId=${serveId} port=${port} pid=${child.pid}`,
     };
 
     res.status(201).json({

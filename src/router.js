@@ -47,6 +47,19 @@ export function buildRouter(store, registry, options = {}) {
   router.get('/.well-known/workbench-host', makeDiscoveryHandler(store));
   router.get('/v1/health', makeHealthHandler());
 
+  // ── request logging (opt-in via config.logLevel) ─────────────────
+  const logLevel = String(options?.config?.logLevel || options?.logLevel || 'info').toLowerCase();
+  if (logLevel === 'debug' || logLevel === 'trace') {
+    router.use((req, res, next) => {
+      const started = Date.now();
+      res.on('finish', () => {
+        // eslint-disable-next-line no-console
+        console.log(`[aiwb-host] ${req.method} ${req.originalUrl} -> ${res.statusCode} ${Date.now() - started}ms`);
+      });
+      next();
+    });
+  }
+
   // ── peer registration (unauthed; invitation secret is the credential) ──
   router.post('/v1/peers/register', auditLog(store, () => 'peer.register'), makeRegisterPeerHandler(store));
   router.get('/v1/peer-registrations/:peerId', makePollRegistrationHandler(store));

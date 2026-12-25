@@ -132,140 +132,162 @@
 
 ### GLOBAL {state-global-0001}
 > current_phase: aiwb-host-phase-0006
-> ai_focus: Fix readAllowOrigins — config nested under options.config; add CORS tests
+> ai_focus: Analyze and troubleshoot serve failing and add logging
 > response_guidance: ""
 > iteration_goal: |
-  ITERATION: aiwb-host — serve lifecycle hardening (post-v1.0)
+  Can you help analyze and troubleshoot this please:
   
-  CONTEXT: Diagnostic from the field: after serve.start the process may
-  survive but the in-memory registry is empty (host restart), OR a
-  crashed process leaves a stale record. Both are bad UX.
+  ==
+  ?
+  hauki
+  Files
+  Sandboxes
+  Browser
+  Settings
+  Tasks
+  + New chat
   
-  TWO FIXES:
+  can you use the local host se
+  3 min ago
+  can you use the local host service at lo
+  Can you test serving port 9090 via the localhost 7777 service?
+  `serve.start` needs your approval before it runs. Here's what I'm asking the host to do:
   
-  1) Cleanup on host shutdown
-     src/index.js — add SIGINT/SIGTERM handler that kills all serve child
-     processes before exit (iterate registry, SIGTERM then SIGKILL each).
-     Currently the host exits and children may be orphaned (detached=true
-     means they survive parent death). This leaves zombie listeners.
+  - **Service:** local-7777
+  - **Workspace:** `smoke`
+  - **Command:** `python3 -m http.server 9090` (bound to 127.0.0.1 on the host machine)
   
-  2) Liveness filter in serve.list
-     src/handlers/serve.js — before returning each record, do
-       try { process.kill(record.pid, 0); } catch { /* dead */ }
-     If the process is gone, either:
-     - filter it out of the response AND remove from registry, OR
-     - include with a `status: "dead"` field (needs openapi.yaml change —
-       pick option A to avoid spec change)
-     Add tests: serve.start → kill(pid) manually → serve.list returns [].
-  
-  3) (optional) Orphan detection on startup
-     On host startup, scan for child processes that might be from a
-     previous host (look for `node -e` or similar with a marker).
-     Either adopt them into the registry (advanced) or log a warning
-     and let the user kill them manually.
-     Suggested marker: pass an env var `AIWB_SERVE_ID=<id>` to each child
-     so a fresh host can find them via /proc or ps.
-  
-  REPORT: file list, test count.
-  
-  DO NOT modify: openapi.yaml (option A doesn't need it), DESIGN.md.
-> iteration_instructions: |
-  CORS FIX (real). The middleware runs — Vary: Origin is set on every response —
-  but ACAO is not emitted for any origin, including the ones present in
-  ~/.aiwb-host/config.json.
-  
-  Verified via curl:
-    curl -i http://127.0.0.1:7777/.well-known/workbench-host -H "Origin: http://localhost:5173"
-    → 200 OK, Vary: Origin, NO Access-Control-Allow-Origin
-  
-    curl -i http://127.0.0.1:7777/.well-known/workbench-host -H "Origin: http://127.0.0.1:5173"
-    → same — no ACAO
-  
-    curl -i -X OPTIONS http://127.0.0.1:7777/v1/health \
-      -H "Origin: http://localhost:5173" \
-      -H "Access-Control-Request-Method: GET" \
-      -H "Access-Control-Request-Headers: Authorization"
-    → 204 with Vary: Origin, NO ACAO, NO ACAM, NO ACAH
-  
-  Config file is correct:
-    $ grep allowOrigins ~/.aiwb-host/config.json
-    → "allowOrigins": ["http://localhost:5173", "http://127.0.0.1:5173"]
-  
-  DIAGNOSIS (verify before fixing):
-  1. Look at src/index.js — find `createApp(...)`. Note the shape of the second
-     argument `options`:
-     - Is `options` an object with config NESTED under options.config?
-       (e.g. createApp(store, { config, serveRegistry, logger }))
-     - Or is options empty/undefined at the call site?
-  2. Check src/store.js — does the store object returned by createStore() have
-     a `readConfig()` method or a `config()` method? (It's a token store —
-     likely no.)
-  3. Confirm: readAllowOrigins(store, options) currently checks options.allowOrigins
-     (flat), store.readConfig, store.config. If options has config nested and
-     store has none of the config methods → returns []. That's the bug.
-  
-  FIX (recommended — defensive, works regardless of call site shape):
-  
-  In src/server.js, extend readAllowOrigins:
-  
-    function readAllowOrigins(store, options) {
-      if (Array.isArray(options?.allowOrigins)) return options.allowOrigins;
-      if (Array.isArray(options?.config?.allowOrigins)) return options.config.allowOrigins;
-      try {
-        if (typeof store?.readConfig === 'function') {
-          const cfg = store.readConfig() || {};
-          if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
-        } else if (typeof store?.config === 'function') {
-          const cfg = store.config() || {};
-          if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
-        }
-      } catch { /* ignore */ }
-      return [];
+  I guessed the workspace id `smoke`  if that's not the right workspace, tell me the correct id. Reply **approved** to proceed (or **denied** to cancel), and I'll then verify the server is actually reachable from your browser with `probeServeUrl`.
+  args: {
+    "id": "local-7777",
+    "operation": "serve.start",
+    "args": {
+      "workspaceId": "smoke",
+      "command": "python3",
+      "args": [
+        "-m",
+        "http.server",
+        "9090"
+      ],
+      "port": 9090
     }
+  }
+  result: {
+    "ok": true,
+    "data": {
+      "requiresConfirmation": true,
+      "action": "callService",
+      "id": "local-7777",
+      "operation": "serve.start",
+      "args": {
+        "workspaceId": "smoke",
+        "command": "python3",
+        "args": [
+          "-m",
+          "http.server",
+          "9090"
+        ],
+        "port": 9090
+      },
+      "capabilities": [
+        "exec.run",
+        "files.read",
+        "files.write",
+        "files.delete",
+        "files.mkdir",
+        "files.list",
+        "serve.start",
+        "serve.
+  Correct, approved
+  The serve didn't come up. Two things stand out:
   
-  Alternative if you prefer fixing the call site instead: in src/index.js, spread
-  config into options:
-    const app = createApp(store, { ...config, serveRegistry, peerStore, logger });
-  That makes options.allowOrigins reachable at top level. Either fix works — pick
-  one (the middleware fix is safer for future call-site changes).
+  1. **The host didn't use port 9090.** Its readiness probe targeted `127.0.0.1:46451`  the host assigns its own port for the spawned server and ignores a port in the command. So `python3 -m http.server 9090` was listening on 9090 while the host probed 46451, which never answered ? `readiness_timeout`, and the process was reaped. `serve.list` confirms nothing is running.
   
-  ADD TESTS — this is why the previous CORS round shipped broken:
+  2. **Port 9090 isn't the host's to give.** `serve.start` picks the port; you don't get to request one.
   
-  Create test/cors.test.js (or extend an existing supertest-based test file).
-  Use createApp with the SAME options shape that index.js passes (so the test
-  matches real production wiring — that's the bug we hit).
+  So this test can't pass as specified  there's no way to make the host serve on 9090 through this API.
   
-  Tests:
-  1. GET /.well-known/workbench-host with Origin: http://localhost:5173
-     → response has Access-Control-Allow-Origin: http://localhost:5173
-     → response has Vary: Origin
-  2. GET /.well-known/workbench-host with Origin: http://127.0.0.1:5173
-     → ACAO: http://127.0.0.1:5173
-  3. GET /.well-known/workbench-host with Origin: http://evil.example
-     → no ACAO header
-     → Vary: Origin still present
-  4. OPTIONS /v1/health with Origin: http://localhost:5173,
-     Access-Control-Request-Method: GET,
-     Access-Control-Request-Headers: Authorization
-     → 204 with ACAO=http://localhost:5173, ACAM contains GET, ACAH contains Authorization
-  5. GET /v1/health with Origin: http://evil.example → no ACAO
-  6. GET /v1/health with no Origin header → 200, no ACAO, no Vary (or Vary fine)
+  What I can do instead, if you want:
+  - **Retry with the host's own port**  e.g. `command: "python3"`, `args: ["-m", "http.server", "<port>", "--bind", "127.0.0.1"]`... won't work either, since the port must match the host's assignment. Better: start a server that reads the port from the environment, or simply serve a static directory via the host's built-in static server if it has one.
+  - **Check the host's docs**  `discovery.get` may describe how `serve.start` chooses ports and whether a static-file mode exists.
   
-  Run: npm test — all tests must pass.
+  Want me to pull the discovery document and see what serve options are actually supported?
+  args: {
+    "id": "local-7777",
+    "operation": "serve.start",
+    "args": {
+      "workspaceId": "smoke",
+      "command": "python3",
+      "args": [
+        "-m",
+        "http.server",
+        "9090",
+        "--bind",
+        "127.0.0.1"
+      ]
+    },
+    "approved": true
+  }
+  result: {
+    "ok": false,
+    "error": "HTTP 504 (Server did not respond on 127.0.0.1:46451/ within 15000ms): {\"error\":\"readiness_timeout\",\"detail\":\"Server did not respond on 127.0.0.1:46451/ within 15000ms\"}",
+    "data": {
+      "error": "readiness_timeout",
+      "detail": "Server did not respond on 127.0.0.1:46451/ within 15000ms"
+    }
+  }
+  args: {
+    "id": "local-7777",
+    "operation": "serve.list",
+    "args": {
+      "workspaceId": "smoke"
+    }
+  }
+  result: {
+    "ok": true,
+    "data": {
+      "services": []
+    }
+  }
+  args: {
+    "limit": 5
+  }
+  result: {
+    "ok": true,
+    "data": [
+      {
+        "ts": 1798202648229,
+        "serviceId": "local-7777",
+        "operation": "serve.start",
+        "method": "POST",
+        "url": "http://localhost:7777/v1/workspaces/smoke/serve",
+        "requestBody": {
+          "workspaceId": "smoke",
+          "command": "python3",
+          "args": [
+            "-m",
+            "http.server",
+            "9090",
+            "--bind",
+            "127.0.0.1"
+          ]
+        },
+        "httpStatus": 504,
+        "responseBody": {
+          "err
+  ? Latest
+  Message (Enter to send, Shift+Enter for newline)
   
-  After accept — verify end-to-end:
-    curl -i http://127.0.0.1:7777/.well-known/workbench-host \
-      -H "Origin: http://localhost:5173" | grep -i 'access-control-allow-origin'
-    → expect: Access-Control-Allow-Origin: http://localhost:5173
+  Send
+  status: ping ok @ 1798202514248
   
-  Then from the workbench browser tab (devtools):
-    fetch('http://127.0.0.1:7777/.well-known/workbench-host')
-      .then(r => r.json())
-      .then(d => console.log('host says:', d.protocolVersion))
-    → prints "host says: v1" — no CORS error
+  ==
   
-  Do NOT touch: /proxy/* CORS, auth, workspaces, exec, peers, serve.
-> context_files: [aiwb-host-file-0006, aiwb-host-file-0031, aiwb-host-file-0005, aiwb-host-file-0046, aiwb-host-file-0044]
+  $ aiwb-host audit tail                                           TS                        OP                 WS     STATUS  DURATION  SUMMARY                                                     2026-12-25T12:44:09.503Z  serve.list         smoke  ok      1         ws=smoke                                                    2026-12-25T12:44:08.225Z  serve.start        smoke  error   15255                                                                 2026-12-25T12:34:40.606Z  serve.list         smoke  ok      10        ws=smoke                                                    2026-12-25T12:11:15.930Z  serve.list         smoke  ok      1         ws=smoke                                                    2026-12-25T11:54:41.547Z  serve.list         smoke  ok      11        ws=smoke                                                    2026-12-25T10:52:06.231Z  exec               smoke  ok      99        cmd=echo args=2
+  
+  ==
+> iteration_instructions: Is there more verbose logging / audit analysis available, and if not, can you add and enable such please?
+> context_files: [aiwb-host-file-0006, aiwb-host-file-0031, aiwb-host-file-0005, aiwb-host-file-0046, aiwb-host-file-0044, aiwb-host-file-0018, aiwb-host-file-0041, aiwb-host-file-0012, aiwb-host-file-0013, aiwb-host-file-0043, aiwb-host-file-0028, aiwb-host-file-0045, aiwb-host-file-0019, aiwb-host-file-0008, aiwb-host-file-0048, aiwb-host-file-0023, aiwb-host-file-0024, aiwb-host-file-0029, aiwb-host-file-0049, aiwb-host-file-0050, aiwb-host-file-0025, aiwb-host-file-0017, aiwb-host-file-0004, aiwb-host-file-0027, aiwb-host-file-0007, aiwb-host-file-0042, aiwb-host-file-0035, aiwb-host-file-0032, aiwb-host-file-0033, aiwb-host-file-0051, aiwb-host-file-0052, aiwb-host-file-0040, aiwb-host-file-0053, aiwb-host-file-0054, aiwb-host-file-0034, aiwb-host-file-0038, aiwb-host-file-0039]
 > last_build_id: ""
 > last_build_status: ""
 
@@ -933,6 +955,55 @@
 ### aiwb-host-file-0047 {aiwb-host-file-0047}
 > type: file
 > path: test/cors.test.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0048 {aiwb-host-file-0048}
+> type: file
+> path: src/console/handlers/audit.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0049 {aiwb-host-file-0049}
+> type: file
+> path: src/console/handlers/settings.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0050 {aiwb-host-file-0050}
+> type: file
+> path: src/console/handlers/tokens.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0051 {aiwb-host-file-0051}
+> type: file
+> path: src/cli/commands/audit.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0052 {aiwb-host-file-0052}
+> type: file
+> path: src/cli/commands/config.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0053 {aiwb-host-file-0053}
+> type: file
+> path: src/cli/commands/service.js
+> role: target
+> include: full
+> status: active
+
+### aiwb-host-file-0054 {aiwb-host-file-0054}
+> type: file
+> path: src/cli/commands/start.js
 > role: target
 > include: full
 > status: active
