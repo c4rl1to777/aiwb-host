@@ -135,7 +135,9 @@
 > ai_focus: Analyze and troubleshoot serve failing and add logging
 > response_guidance: ""
 > iteration_goal: |
-  Can you help analyze and troubleshoot this please:
+  Need guidance on what and how exactly can be run via serve?
+  
+  Please see:
   
   ==
   ?
@@ -147,28 +149,20 @@
   Tasks
   + New chat
   
-  can you use the local host se
-  3 min ago
-  can you use the local host service at lo
-  Can you test serving port 9090 via the localhost 7777 service?
-  `serve.start` needs your approval before it runs. Here's what I'm asking the host to do:
+  Can you test serving port 909
+  just now
+  Can you test serving port 9090 via the l
+  Can you test serving port 9090 via the localhost 7777 service in workspace smoke?
+  `serve.start` is a risky operation, so it needs your approval before it runs.
   
-  - **Service:** local-7777
-  - **Workspace:** `smoke`
-  - **Command:** `python3 -m http.server 9090` (bound to 127.0.0.1 on the host machine)
+  I've requested: **serve.start** on `local-7777`, workspace `smoke`, port `9090`.
   
-  I guessed the workspace id `smoke`  if that's not the right workspace, tell me the correct id. Reply **approved** to proceed (or **denied** to cancel), and I'll then verify the server is actually reachable from your browser with `probeServeUrl`.
+  Approve and I'll start the server, then probe the URL from your browser to confirm it's actually reachable (not just alive on the host).
   args: {
     "id": "local-7777",
     "operation": "serve.start",
     "args": {
       "workspaceId": "smoke",
-      "command": "python3",
-      "args": [
-        "-m",
-        "http.server",
-        "9090"
-      ],
       "port": 9090
     }
   }
@@ -181,12 +175,6 @@
       "operation": "serve.start",
       "args": {
         "workspaceId": "smoke",
-        "command": "python3",
-        "args": [
-          "-m",
-          "http.server",
-          "9090"
-        ],
         "port": 9090
       },
       "capabilities": [
@@ -197,96 +185,38 @@
         "files.mkdir",
         "files.list",
         "serve.start",
-        "serve.
-  Correct, approved
-  The serve didn't come up. Two things stand out:
-  
-  1. **The host didn't use port 9090.** Its readiness probe targeted `127.0.0.1:46451`  the host assigns its own port for the spawned server and ignores a port in the command. So `python3 -m http.server 9090` was listening on 9090 while the host probed 46451, which never answered ? `readiness_timeout`, and the process was reaped. `serve.list` confirms nothing is running.
-  
-  2. **Port 9090 isn't the host's to give.** `serve.start` picks the port; you don't get to request one.
-  
-  So this test can't pass as specified  there's no way to make the host serve on 9090 through this API.
-  
-  What I can do instead, if you want:
-  - **Retry with the host's own port**  e.g. `command: "python3"`, `args: ["-m", "http.server", "<port>", "--bind", "127.0.0.1"]`... won't work either, since the port must match the host's assignment. Better: start a server that reads the port from the environment, or simply serve a static directory via the host's built-in static server if it has one.
-  - **Check the host's docs**  `discovery.get` may describe how `serve.start` chooses ports and whether a static-file mode exists.
-  
-  Want me to pull the discovery document and see what serve options are actually supported?
+        "serve.list",
+        "serve.stop",
+        "serve.stopAll",
+        "peers.list",
+        "peers.invite",
+        "peers.
+  Approved
+  The host rejected it  `serve.start` needs a `command` to run. What should the server serve? (e.g. a static file server like `python3 -m http.server`, or a specific script/binary in the workspace)
   args: {
     "id": "local-7777",
     "operation": "serve.start",
     "args": {
       "workspaceId": "smoke",
-      "command": "python3",
-      "args": [
-        "-m",
-        "http.server",
-        "9090",
-        "--bind",
-        "127.0.0.1"
-      ]
+      "port": 9090
     },
     "approved": true
   }
   result: {
     "ok": false,
-    "error": "HTTP 504 (Server did not respond on 127.0.0.1:46451/ within 15000ms): {\"error\":\"readiness_timeout\",\"detail\":\"Server did not respond on 127.0.0.1:46451/ within 15000ms\"}",
+    "error": "HTTP 400 (command is required): {\"error\":\"bad_request\",\"detail\":\"command is required\"}",
     "data": {
-      "error": "readiness_timeout",
-      "detail": "Server did not respond on 127.0.0.1:46451/ within 15000ms"
+      "error": "bad_request",
+      "detail": "command is required"
     }
   }
-  args: {
-    "id": "local-7777",
-    "operation": "serve.list",
-    "args": {
-      "workspaceId": "smoke"
-    }
-  }
-  result: {
-    "ok": true,
-    "data": {
-      "services": []
-    }
-  }
-  args: {
-    "limit": 5
-  }
-  result: {
-    "ok": true,
-    "data": [
-      {
-        "ts": 1798202648229,
-        "serviceId": "local-7777",
-        "operation": "serve.start",
-        "method": "POST",
-        "url": "http://localhost:7777/v1/workspaces/smoke/serve",
-        "requestBody": {
-          "workspaceId": "smoke",
-          "command": "python3",
-          "args": [
-            "-m",
-            "http.server",
-            "9090",
-            "--bind",
-            "127.0.0.1"
-          ]
-        },
-        "httpStatus": 504,
-        "responseBody": {
-          "err
   ? Latest
   Message (Enter to send, Shift+Enter for newline)
   
   Send
-  status: ping ok @ 1798202514248
-  
+  status: ping ok @ 1798203725695
   ==
-  
-  $ aiwb-host audit tail                                           TS                        OP                 WS     STATUS  DURATION  SUMMARY                                                     2026-12-25T12:44:09.503Z  serve.list         smoke  ok      1         ws=smoke                                                    2026-12-25T12:44:08.225Z  serve.start        smoke  error   15255                                                                 2026-12-25T12:34:40.606Z  serve.list         smoke  ok      10        ws=smoke                                                    2026-12-25T12:11:15.930Z  serve.list         smoke  ok      1         ws=smoke                                                    2026-12-25T11:54:41.547Z  serve.list         smoke  ok      11        ws=smoke                                                    2026-12-25T10:52:06.231Z  exec               smoke  ok      99        cmd=echo args=2
-  
-  ==
-> iteration_instructions: Is there more verbose logging / audit analysis available, and if not, can you add and enable such please?
+> iteration_instructions: ""
 > context_files: [aiwb-host-file-0006, aiwb-host-file-0031, aiwb-host-file-0005, aiwb-host-file-0046, aiwb-host-file-0044, aiwb-host-file-0018, aiwb-host-file-0041, aiwb-host-file-0012, aiwb-host-file-0013, aiwb-host-file-0043, aiwb-host-file-0028, aiwb-host-file-0045, aiwb-host-file-0019, aiwb-host-file-0008, aiwb-host-file-0048, aiwb-host-file-0023, aiwb-host-file-0024, aiwb-host-file-0029, aiwb-host-file-0049, aiwb-host-file-0050, aiwb-host-file-0025, aiwb-host-file-0017, aiwb-host-file-0004, aiwb-host-file-0027, aiwb-host-file-0007, aiwb-host-file-0042, aiwb-host-file-0035, aiwb-host-file-0032, aiwb-host-file-0033, aiwb-host-file-0051, aiwb-host-file-0052, aiwb-host-file-0040, aiwb-host-file-0053, aiwb-host-file-0054, aiwb-host-file-0034, aiwb-host-file-0038, aiwb-host-file-0039]
 > last_build_id: ""
 > last_build_status: ""

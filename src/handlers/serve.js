@@ -75,7 +75,7 @@ function probeOnce(port, readinessPath, timeoutMs = 1000) {
       resolve({ ok: false, reason: 'timeout' });
     });
     req.on('error', (err) => {
-      resolve({ ok: false, reason: err.code || 'error' });
+      resolve({ ok: false, reason: err.code || 'error', message: err.message });
     });
     req.end();
   });
@@ -83,13 +83,21 @@ function probeOnce(port, readinessPath, timeoutMs = 1000) {
 
 async function waitForReadiness(port, readinessPath, deadlineMs, isAlive) {
   const deadline = Date.now() + deadlineMs;
+  let attempts = 0;
+  let lastReason = null;
+  let lastMessage = null;
   while (Date.now() < deadline) {
-    if (!isAlive()) return { ok: false, reason: 'process_exited' };
+    if (!isAlive()) {
+      return { ok: false, reason: 'process_exited', attempts, lastReason, lastMessage };
+    }
+    attempts += 1;
     const r = await probeOnce(port, readinessPath, 1000);
-    if (r.ok) return { ok: true, status: r.status };
+    if (r.ok) return { ok: true, status: r.status, attempts };
+    lastReason = r.reason || null;
+    lastMessage = r.message || null;
     await new Promise((res) => setTimeout(res, 100));
   }
-  return { ok: false, reason: 'timeout' };
+  return { ok: false, reason: 'timeout', attempts, lastReason, lastMessage };
 }
 
 /**
@@ -153,12 +161,16 @@ export function makeStartServeHandler(store, registry, options = {}) {
 
     const body = req.body || {};
     if (typeof body.command !== 'string' || body.command.length === 0) {
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] serve.start rejected: command is required (ws=${id}) body=${JSON.stringify(body)}`);
       return res.status(400).json({ error: 'bad_request', detail: 'command is required' });
     }
     const args = Array.isArray(body.args) ? body.args.map(String) : [];
     const readinessPath = typeof body.readinessPath === 'string' && body.readinessPath.length
       ? body.readinessPath
       : '/';
+    // eslint-disable-next-line no-console
+    console.log(`[aiwb-host] serve.start request ws=${id} body=${JSON.stringify({ command: body.command, args, port: body.port, cwd: body.cwd, readinessPath, readinessTimeoutMs: body.readinessTimeoutMs })}`);
     const readinessTimeoutMs = Number.isFinite(body.readinessTimeoutMs) && body.readinessTimeoutMs > 0
       ? body.readinessTimeoutMs
       : 15000;
@@ -166,6 +178,8 @@ export function makeStartServeHandler(store, registry, options = {}) {
     const cwdRel = body.cwd === undefined || body.cwd === null ? '.' : body.cwd;
     const cwdRes = resolveInWorkspace(ws.path, cwdRel);
     if (!cwdRes.ok) {
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] serve.start cwd rejected ws=${id} cwd=${JSON.stringify(cwdRel)}`);
       return res.status(403).json({ error: 'forbidden', detail: 'cwd rejected' });
     }
 
@@ -176,11 +190,16 @@ export function makeStartServeHandler(store, registry, options = {}) {
       try {
         port = await pickFreePort();
       } catch (err) {
+        // eslint-disable-next-line no-console
+        console.error(`[aiwb-host] serve.start pickFreePort failed ws=${id}:`, err?.stack || err);
         return res.status(500).json({ error: 'internal_error', detail: err.message });
       }
     }
 
     const env = buildEnv(body.env, port);
+
+    // eslint-disable-next-line no-console
+    console.log(`[aiwb-host] serve.start ws=${id} cmd=${body.command} args=${JSON.stringify(args)} cwd=${cwdRes.abs} port=${port} readinessPath=${readinessPath} timeoutMs=${readinessTimeoutMs}`);
 
     let child;
     try {
@@ -192,6 +211,8 @@ export function makeStartServeHandler(store, registry, options = {}) {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error(`[aiwb-host] serve.start spawn threw ws=${id} cmd=${body.command}:`, err?.stack || err);
       return res.status(400).json({ error: 'bad_request', detail: err.message });
     }
 
@@ -201,10 +222,14 @@ export function makeStartServeHandler(store, registry, options = {}) {
     let spawnError = null;
 
     child.on('error', (err) => {
+      // eslint-disable-next-line no-console
+      console.error(`[aiwb-host] serve.start child error ws=${id} cmd=${body.command}:`, err?.message || err);
       spawnError = err;
       exited = true;
     });
     child.on('exit', (code, signal) => {
+      // eslint-disable-next-line no-console
+      console.log(`[aiwb-host] serve.start child exit ws=${id} cmd=${body.command} code=${code} signal=${signal}`);
       exited = true;
       exitCode = code;
       exitSignal = signal;
@@ -219,14 +244,29 @@ export function makeStartServeHandler(store, registry, options = {}) {
       const next = cur + chunk;
       return next.length > OUTPUT_TAIL_BYTES ? next.slice(next.length - OUTPUT_TAIL_BYTES) : next;
     };
-    child.stdout?.on('data', (d) => { stdoutTail = appendTail(stdoutTail, d.toString('utf8')); });
-    child.stderr?.on('data', (d) => { stderrTail = appendTail(stderrTail, d.toString('utf8')); });
+    child.stdout?.on('data', (d) => {
+      const s = d.toString('utf8');
+      stdoutTail = appendTail(stdoutTail, s);
+      // eslint-disable-next-line no-console
+      console.log(`[aiwb-host] serve.start stdout ws=${id} port=${port}: ${s.trimEnd()}`);
+    });
+    child.stderr?.on('data', (d) => {
+      const s = d.toString('utf8');
+      stderrTail = appendTail(stderrTail, s);
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] serve.start stderr ws=${id} port=${port}: ${s.trimEnd()}`);
+    });
 
     const isAlive = () => !exited && isProcessAlive(child.pid);
 
     const ready = await waitForReadiness(port, readinessPath, readinessTimeoutMs, isAlive);
 
+    // eslint-disable-next-line no-console
+    console.log(`[aiwb-host] serve.start readiness ws=${id} port=${port} ok=${ready.ok}${ready.ok ? ' status=' + ready.status : ' reason=' + (ready.reason || 'unknown')} pid=${child.pid ?? 'null'} exited=${exited} exitCode=${exitCode} exitSignal=${exitSignal}`);
+
     if (!ready.ok) {
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] serve.start failed ws=${id} port=${port} reason=${ready.reason || 'unknown'} stdoutTail=${JSON.stringify(stdoutTail.slice(-512))} stderrTail=${JSON.stringify(stderrTail.slice(-512))}`);
       // Kill the group and do not register.
       if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
       const diagnostics = {
@@ -236,6 +276,9 @@ export function makeStartServeHandler(store, registry, options = {}) {
         pid: child.pid ?? null,
         exitCode,
         exitSignal,
+        attempts: ready.attempts ?? null,
+        lastReason: ready.lastReason ?? null,
+        lastMessage: ready.lastMessage ?? null,
         stdoutTail: stdoutTail.slice(-OUTPUT_TAIL_BYTES),
         stderrTail: stderrTail.slice(-OUTPUT_TAIL_BYTES),
       };
@@ -250,9 +293,10 @@ export function makeStartServeHandler(store, registry, options = {}) {
           diagnostics,
         });
       }
+      const lastHint = ready.lastReason ? ` (last probe: ${ready.lastReason}${ready.lastMessage ? ' — ' + ready.lastMessage : ''})` : '';
       return res.status(504).json({
         error: 'readiness_timeout',
-        detail: `Server did not respond on 127.0.0.1:${port}${readinessPath} within ${readinessTimeoutMs}ms`,
+        detail: `Server did not respond on 127.0.0.1:${port}${readinessPath} within ${readinessTimeoutMs}ms${lastHint}`,
         diagnostics,
       });
     }
@@ -260,6 +304,8 @@ export function makeStartServeHandler(store, registry, options = {}) {
     // Bind-address enforcement (Linux only, best-effort).
     if (enforceLoopbackEnabled(options)) {
       const check = checkBindAddress(port);
+      // eslint-disable-next-line no-console
+      console.log(`[aiwb-host] serve.start bind-check ws=${id} port=${port} checked=${check.checked}${check.checked ? ' loopbackOnly=' + check.loopbackOnly : ' reason=' + (check.reason || 'unknown')}`);
       if (check.checked && !check.loopbackOnly) {
         if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
         req.auditSummary = {
@@ -287,6 +333,9 @@ export function makeStartServeHandler(store, registry, options = {}) {
       workspacePath: ws.path,
     };
     registry.add(record);
+
+    // eslint-disable-next-line no-console
+    console.log(`[aiwb-host] serve.start ok ws=${id} serveId=${serveId} port=${port} pid=${child.pid}`);
 
     req.auditSummary = {
       argsSummary: `cmd=${body.command} args=${args.length} ws=${id} port=${port}`,
@@ -316,12 +365,16 @@ export function makeListServeHandler(store, registry) {
     if (!ws) {
       return res.status(404).json({ error: 'not_found', detail: `Workspace not found: ${id}` });
     }
-    const services = registry.listByWorkspace(id).map((r) => ({
+    const records = registry.listByWorkspace(id);
+    // eslint-disable-next-line no-console
+    console.log(`[aiwb-host] serve.list ws=${id} count=${records.length}`);
+    const services = records.map((r) => ({
       serveId: r.serveId,
       port: r.port,
       proxyUrl: `/proxy/${encodeURIComponent(r.workspaceId)}/${encodeURIComponent(r.serveId)}/`,
       pid: r.pid,
       startedAt: r.startedAt,
+      alive: isProcessAlive(r.pid),
     }));
     req.auditSummary = {
       argsSummary: `ws=${id}`,
@@ -346,8 +399,12 @@ export function makeStopServeHandler(store, registry) {
     }
     const record = registry.get(serveId);
     if (!record || record.workspaceId !== id) {
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] serve.stop not found ws=${id} serveId=${serveId}`);
       return res.status(404).json({ error: 'not_found', detail: `Serve not found: ${serveId}` });
     }
+    // eslint-disable-next-line no-console
+    console.log(`[aiwb-host] serve.stop ws=${id} serveId=${serveId} pid=${record.pid} port=${record.port}`);
     await stopServeRecord(record);
     registry.delete(serveId);
     req.auditSummary = {
@@ -372,6 +429,8 @@ export function makeStopAllServeHandler(store, registry) {
       return res.status(404).json({ error: 'not_found', detail: `Workspace not found: ${id}` });
     }
     const records = registry.listByWorkspace(id);
+    // eslint-disable-next-line no-console
+    console.log(`[aiwb-host] serve.stop_all ws=${id} count=${records.length}`);
     for (const rec of records) {
       await stopServeRecord(rec);
       registry.delete(rec.serveId);

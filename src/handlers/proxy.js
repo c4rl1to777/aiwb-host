@@ -146,9 +146,13 @@ export function makeProxyHandler(store, registry, options = {}) {
     // ── lookup ──────────────────────────────────────────────────────
     const record = registry.get(serveId);
     if (!record || record.workspaceId !== workspaceId) {
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] proxy serve_not_found ws=${workspaceId} serveId=${serveId}`);
       return res.status(404).json({ error: 'serve_not_found', detail: `Serve not found: ${serveId}` });
     }
     if (!isProcessAlive(record.pid)) {
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] proxy upstream_down ws=${workspaceId} serveId=${serveId} pid=${record.pid}`);
       return res.status(404).json({ error: 'upstream_down', detail: 'Serve process is not running' });
     }
 
@@ -183,6 +187,8 @@ export function makeProxyHandler(store, registry, options = {}) {
         body,
       });
     } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] proxy upstream error ws=${workspaceId} serveId=${serveId} port=${record.port} path=${upstreamPath}: ${err?.code || ''} ${err?.message || err}`);
       if (err && err.code === 'UPSTREAM_TIMEOUT') {
         return res.status(504).json({ error: 'upstream_timeout', detail: 'Upstream did not respond in time' });
       }

@@ -60,6 +60,19 @@ export function buildRouter(store, registry, options = {}) {
     });
   }
 
+  // ── always-on logging for serve + proxy routes ───────────────────
+  router.use((req, res, next) => {
+    if (!req.path.startsWith('/v1/workspaces/') && !req.path.startsWith('/proxy/')) return next();
+    const isServe = req.path.includes('/serve') || req.path.startsWith('/proxy/');
+    if (!isServe) return next();
+    const started = Date.now();
+    res.on('finish', () => {
+      // eslint-disable-next-line no-console
+      console.log(`[aiwb-host] ${req.method} ${req.originalUrl} -> ${res.statusCode} ${Date.now() - started}ms`);
+    });
+    next();
+  });
+
   // ── peer registration (unauthed; invitation secret is the credential) ──
   router.post('/v1/peers/register', auditLog(store, () => 'peer.register'), makeRegisterPeerHandler(store));
   router.get('/v1/peer-registrations/:peerId', makePollRegistrationHandler(store));

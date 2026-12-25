@@ -84,6 +84,8 @@ export function createApp(store, options = {}) {
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     if (err && err.type === 'entity.parse.failed') {
+      // eslint-disable-next-line no-console
+      console.warn(`[aiwb-host] ${req.method} ${req.originalUrl} -> 400: malformed JSON body`);
       return res.status(400).json({ error: 'bad_request', detail: 'Malformed JSON body' });
     }
     const status = err && err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
