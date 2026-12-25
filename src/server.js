@@ -54,6 +54,22 @@ function appCors(store, options) {
   };
 }
 
+/**
+ * The proxy handler reads allowOrigins from options.allowOrigins /
+ * options.config.allowOrigins. The console settings page writes to
+ * config.json, so re-read it per request to pick up changes without a
+ * restart. Falls back to the boot-time options if the read fails.
+ */
+function liveAllowOrigins(store, options) {
+  try {
+    if (typeof store?.readConfig === 'function') {
+      const cfg = store.readConfig() || {};
+      if (Array.isArray(cfg.allowOrigins)) return cfg.allowOrigins;
+    }
+  } catch { /* ignore */ }
+  return readAllowOrigins(store, options);
+}
+
 export function createApp(store, options = {}) {
   const app = express();
   app.disable('x-powered-by');
@@ -73,7 +89,10 @@ export function createApp(store, options = {}) {
   app.locals.serveRegistry = registry;
 
   app.use(buildConsoleRouter(store, options));
-  app.use(buildRouter(store, registry, options));
+  app.use(buildRouter(store, registry, {
+    ...options,
+    get allowOrigins() { return liveAllowOrigins(store, options); },
+  }));
 
   // 404 fallback
   app.use((req, res) => {

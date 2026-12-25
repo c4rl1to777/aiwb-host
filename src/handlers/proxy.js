@@ -31,8 +31,9 @@ function applyCors(req, res, options) {
   if (!allow.includes(origin)) return false;
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Requested-With');
+  res.setHeader('Access-Control-Max-Age', '600');
   res.setHeader('Vary', 'Origin');
   return true;
 }
@@ -115,8 +116,20 @@ export function makeProxyHandler(store, registry, options = {}) {
     const { workspaceId, serveId } = req.params;
     const rest = req.params.splat ?? '';
 
+    // ── CORS preflight (before auth) ────────────────────────────────
+    // Browsers never send Authorization on a preflight OPTIONS, so the
+    // preflight must be answered before the auth check or the browser
+    // reports a CORS failure instead of the real 401.
+    const origin = req.headers.origin;
+    const acrm = req.headers['access-control-request-method'];
+    if (req.method === 'OPTIONS' && origin && acrm) {
+      applyCors(req, res, options);
+      return res.status(204).end();
+    }
+
     // ── auth ────────────────────────────────────────────────────────
     if (!req.token) {
+      applyCors(req, res, options);
       return res.status(401).json({ error: 'unauthorized', detail: 'Missing or invalid bearer token' });
     }
     const isGet = req.method === 'GET' || req.method === 'HEAD';
@@ -124,6 +137,7 @@ export function makeProxyHandler(store, registry, options = {}) {
       ? hasAnyScope(req.token, ['serve', 'admin', 'fs:read'])
       : hasAnyScope(req.token, ['serve', 'admin']);
     if (!allowed) {
+      applyCors(req, res, options);
       return res.status(403).json({
         error: 'forbidden',
         detail: isGet
@@ -132,15 +146,8 @@ export function makeProxyHandler(store, registry, options = {}) {
       });
     }
     if (!canSeeWorkspace(req.token, workspaceId)) {
-      return res.status(404).json({ error: 'serve_not_found', detail: 'Serve not found' });
-    }
-
-    // ── CORS preflight ──────────────────────────────────────────────
-    const origin = req.headers.origin;
-    const acrm = req.headers['access-control-request-method'];
-    if (req.method === 'OPTIONS' && origin && acrm) {
       applyCors(req, res, options);
-      return res.status(204).end();
+      return res.status(404).json({ error: 'serve_not_found', detail: 'Serve not found' });
     }
 
     // ── lookup ──────────────────────────────────────────────────────
@@ -148,11 +155,13 @@ export function makeProxyHandler(store, registry, options = {}) {
     if (!record || record.workspaceId !== workspaceId) {
       // eslint-disable-next-line no-console
       console.warn(`[aiwb-host] proxy serve_not_found ws=${workspaceId} serveId=${serveId}`);
+      applyCors(req, res, options);
       return res.status(404).json({ error: 'serve_not_found', detail: `Serve not found: ${serveId}` });
     }
     if (!isProcessAlive(record.pid)) {
       // eslint-disable-next-line no-console
       console.warn(`[aiwb-host] proxy upstream_down ws=${workspaceId} serveId=${serveId} pid=${record.pid}`);
+      applyCors(req, res, options);
       return res.status(404).json({ error: 'upstream_down', detail: 'Serve process is not running' });
     }
 
@@ -162,6 +171,7 @@ export function makeProxyHandler(store, registry, options = {}) {
       try {
         body = await readBody(req);
       } catch (err) {
+        applyCors(req, res, options);
         if (err && err.code === 'PAYLOAD_TOO_LARGE') {
           return res.status(413).json({ error: 'payload_too_large', detail: 'Request body exceeds 50MB' });
         }
@@ -189,6 +199,7 @@ export function makeProxyHandler(store, registry, options = {}) {
     } catch (err) {
       // eslint-disable-next-line no-console
       console.warn(`[aiwb-host] proxy upstream error ws=${workspaceId} serveId=${serveId} port=${record.port} path=${upstreamPath}: ${err?.code || ''} ${err?.message || err}`);
+      applyCors(req, res, options);
       if (err && err.code === 'UPSTREAM_TIMEOUT') {
         return res.status(504).json({ error: 'upstream_timeout', detail: 'Upstream did not respond in time' });
       }
@@ -196,17 +207,20 @@ export function makeProxyHandler(store, registry, options = {}) {
     }
 
     // ── response ────────────────────────────────────────────────────
-    applyCors(req, res, options);
+    // Copy upstream headers first, then apply our CORS headers last so the
+    // upstream cannot clobber (or omit) them.
     for (const [k, v] of Object.entries(upstream.headers)) {
       const lower = k.toLowerCase();
       if (HOP_BY_HOP.has(lower)) continue;
       if (lower === 'content-length') continue;
+      if (lower.startsWith('access-control-')) continue;
       try {
         res.setHeader(k, v);
       } catch {
         // ignore invalid header values
       }
     }
+    applyCors(req, res, options);
     res.status(upstream.status);
     res.end(upstream.body);
   };

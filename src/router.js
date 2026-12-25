@@ -109,9 +109,15 @@ export function buildRouter(store, registry, options = {}) {
 
   // ── proxy ────────────────────────────────────────────────────────
   // No audit middleware — proxy is passthrough, high volume.
+  // The proxy handler answers CORS preflight itself (before auth), so
+  // OPTIONS must reach it without the bearer-auth middleware.
   const proxyHandler = makeProxyHandler(store, registry, options);
-  router.all('/proxy/:workspaceId/:serveId/*splat', auth, proxyHandler);
-  router.all('/proxy/:workspaceId/:serveId', auth, proxyHandler);
+  const proxyAuth = (req, res, next) => {
+    if (req.method === 'OPTIONS') return next();
+    return auth(req, res, next);
+  };
+  router.all('/proxy/:workspaceId/:serveId/*splat', proxyAuth, proxyHandler);
+  router.all('/proxy/:workspaceId/:serveId', proxyAuth, proxyHandler);
 
   // ── peers (admin) ────────────────────────────────────────────────
   router.get('/v1/peers', auth, requireScope('admin'), makeListPeersHandler(store));
