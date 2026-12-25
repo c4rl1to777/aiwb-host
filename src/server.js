@@ -45,7 +45,6 @@ function appCors(store, options) {
     }
 
     if (req.method === 'OPTIONS' && req.headers['access-control-request-method']) {
-      if (allowed) return res.status(204).end();
       return res.status(204).end();
     }
 

@@ -14,7 +14,7 @@ export function bootstrap(workRoot = defaultWorkRoot()) {
   }
 
   const config = readConfig(workRoot);
-  const app = createApp(store, { config });
+  const app = createApp(store, { config, allowOrigins: config.allowOrigins });
   return { app, store, config };
 }
 

@@ -134,7 +134,41 @@
 > current_phase: aiwb-host-phase-0006
 > ai_focus: Fix readAllowOrigins — config nested under options.config; add CORS tests
 > response_guidance: ""
-> iteration_goal: "Add app-level CORS middleware so the workbench (http://localhost:5173) can read .well-known and call /v1/* cross-origin with bearer auth. ACAO/ACAM/ACAH emitted only for origins in config.allowOrigins. OPTIONS preflight returns 204. /proxy/* keeps its own CORS."
+> iteration_goal: |
+  ITERATION: aiwb-host — serve lifecycle hardening (post-v1.0)
+  
+  CONTEXT: Diagnostic from the field: after serve.start the process may
+  survive but the in-memory registry is empty (host restart), OR a
+  crashed process leaves a stale record. Both are bad UX.
+  
+  TWO FIXES:
+  
+  1) Cleanup on host shutdown
+     src/index.js — add SIGINT/SIGTERM handler that kills all serve child
+     processes before exit (iterate registry, SIGTERM then SIGKILL each).
+     Currently the host exits and children may be orphaned (detached=true
+     means they survive parent death). This leaves zombie listeners.
+  
+  2) Liveness filter in serve.list
+     src/handlers/serve.js — before returning each record, do
+       try { process.kill(record.pid, 0); } catch { /* dead */ }
+     If the process is gone, either:
+     - filter it out of the response AND remove from registry, OR
+     - include with a `status: "dead"` field (needs openapi.yaml change —
+       pick option A to avoid spec change)
+     Add tests: serve.start → kill(pid) manually → serve.list returns [].
+  
+  3) (optional) Orphan detection on startup
+     On host startup, scan for child processes that might be from a
+     previous host (look for `node -e` or similar with a marker).
+     Either adopt them into the registry (advanced) or log a warning
+     and let the user kill them manually.
+     Suggested marker: pass an env var `AIWB_SERVE_ID=<id>` to each child
+     so a fresh host can find them via /proc or ps.
+  
+  REPORT: file list, test count.
+  
+  DO NOT modify: openapi.yaml (option A doesn't need it), DESIGN.md.
 > iteration_instructions: |
   CORS FIX (real). The middleware runs — Vary: Origin is set on every response —
   but ACAO is not emitted for any origin, including the ones present in
