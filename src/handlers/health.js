@@ -5,7 +5,7 @@ export function makeHealthHandler() {
     res.status(200).json({
       ok: true,
       uptimeMs: Date.now() - STARTED_AT,
-      version: '0.1.0',
+      version: '1.0.0',
     });
   };
 }

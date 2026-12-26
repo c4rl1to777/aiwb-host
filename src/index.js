@@ -3,6 +3,7 @@ import path from 'node:path';
 import { Store, defaultWorkRoot } from './store.js';
 import { createApp } from './server.js';
 import { createSocketApp, mountSocket } from './socket.js';
+import { createWss, closeWss } from './ws.js';
 import { readConfig } from './console/config-io.js';
 
 export function bootstrap(workRoot = defaultWorkRoot()) {
@@ -28,7 +29,10 @@ export function startDaemon({ port, bind, workRoot } = {}) {
 
   const server = app.listen(p, b, () => {
     console.log(`aiwb-host listening on http://${b}:${p}`);
+    console.log(`WebSocket: ws://${b}:${p}/ws`);
   });
+
+  const wss = createWss(server, { store, port: p });
 
   let socketPath = null;
   let socketServer = null;
@@ -47,6 +51,7 @@ export function startDaemon({ port, bind, workRoot } = {}) {
   }
 
   const cleanup = () => {
+    closeWss(wss);
     if (socketPath) {
       try { fs.rmSync(socketPath, { force: true }); } catch { /* ignore */ }
     }
@@ -59,7 +64,7 @@ export function startDaemon({ port, bind, workRoot } = {}) {
   process.once('SIGINT', () => { cleanup(); process.exit(0); });
   process.once('SIGTERM', () => { cleanup(); process.exit(0); });
 
-  return { server, socketServer, socketPath, store, app, cleanup };
+  return { server, wss, socketServer, socketPath, store, app, cleanup };
 }
 
 if (isMain) {
