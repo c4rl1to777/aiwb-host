@@ -22,14 +22,17 @@ export function bootstrap(workRoot = defaultWorkRoot()) {
 const isMain = process.argv[1] && import.meta.url === new URL('file://' + process.argv[1]).href;
 
 export function startDaemon({ port, bind, workRoot } = {}) {
-  const p = Number(port ?? process.env.PORT ?? 7777);
-  const b = bind ?? process.env.BIND ?? '127.0.0.1';
   const root = workRoot ?? process.env.AIWB_HOST_ROOT ?? defaultWorkRoot();
-  const { app, store } = bootstrap(root);
+  const { app, store, config } = bootstrap(root);
+  const p = Number(port ?? process.env.PORT ?? config?.port ?? 7777);
+  const b = bind ?? process.env.BIND ?? config?.bind ?? '127.0.0.1';
 
   const server = app.listen(p, b, () => {
     console.log(`aiwb-host listening on http://${b}:${p}`);
     console.log(`WebSocket: ws://${b}:${p}/ws`);
+  });
+  server.on('error', (err) => {
+    console.error(`aiwb-host failed to bind ${b}:${p}: ${err?.code || ''} ${err?.message || err}`);
   });
 
   const wss = createWss(server, { store, port: p });

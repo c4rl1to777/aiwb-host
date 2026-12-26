@@ -132,260 +132,48 @@
 
 ### GLOBAL {state-global-0001}
 > current_phase: aiwb-host-phase-0006
-> ai_focus: WebSocket transport for the HTTP API (not pub/sub)
+> ai_focus: Fix binding to 0.0.0.0 when set so in config.
 > response_guidance: ""
-> iteration_goal: "Add /ws WebSocket endpoint that accepts {id, method, path, headers, body} frames, forwards each through the existing Express router via loopback HTTP, and returns {id, status, headers, body}. Bearer in Sec-WebSocket-Protocol subprotocol, close 4401 on invalid. Same auth/scopes as HTTP."
+> iteration_goal: Bughunting
 > iteration_instructions: |
-  ITERATION: aiwb-host — WebSocket transport for the HTTP API
+  Help find out and fix why aiwb-host is not bindikg to 0.0.0.0:
   
-  === CONTEXT ===
+  ==
   
-  The AI Workbench (ai-workbench repo) has a WebSocket transport
-  (src/services/wss.ts) that replaces HTTP when a service's baseUrl
-  starts with ws:// or wss://. The workbench pools and reuses
-  connections, closes idle ones after 60s, and reopens transparently
-  on next call.
+  const w = await import('/src/services/wss.ts');
+  const c = await w.openWss('ws://10.30.220.126:7777/ws', 'aiwb_ucSuPdmgqoltMInHTRJmu10gMZYvd6-S');
+  const r = await c.call('GET', '/.well-known/workbench-host');
+  console.log(r.status, JSON.parse(r.body).protocolVersion);
+  wss.ts:121 WebSocket connection to 'ws://10.30.220.126:7777/ws' failed: Error in connection establishment: net::ERR_CONNECTION_REFUSED
+  createEntry @ wss.ts:121
+  getEntry @ wss.ts:228
+  (anonymous) @ wss.ts:302
+  (anonymous) @ VM1346:2
+  wss.ts:142 Uncaught Error: wss connection failed: ws://10.30.220.126:7777/ws
+      at WebSocket.onError (wss.ts:141:14)
+  (anonymous) @ wss.ts:141
   
-  This iteration adds a matching WebSocket endpoint to aiwb-host so
-  containers on a LAN can be reached via ws://host:port/ws.
   
-  === THIS IS A TRANSPORT, NOT A PUB/SUB RELAY ===
+  ==
   
-  Explicitly NOT what you are building:
-    - NO channels, topics, subscriptions, publish/subscribe
-    - NO messaging, chat, presence, or state sync
-    - NO new route logic, no new API surface, no new scopes
+  $ lxc exec aiwb-3f2c7833 -- ss -ntlp                             State   Recv-Q  Send-Q   Local Address:Port   Peer Address:Port  Process                                                          LISTEN  0       4096     127.0.0.53%lo:53          0.0.0.0:*      users:(("systemd-resolve",pid=7563,fd=14))                      LISTEN  0       4096        127.0.0.54:53          0.0.0.0:*      users:(("systemd-resolve",pid=7563,fd=16))                      LISTEN  0       511          127.0.0.1:7777        0.0.0.0:*      users:(("node",pid=7800,fd=25))                                 LISTEN  0       4096           0.0.0.0:22          0.0.0.0:*      users:(("systemd",pid=1,fd=110))
+  LISTEN  0       4096              [::]:22             [::]:*      users:(("systemd",pid=1,fd=112))                                $
   
-  What it IS:
-    - A thin transport wrapper around the EXISTING HTTP API
-    - One WS endpoint at /ws
-    - Each WS frame is an HTTP request; the response frame is an HTTP
-      response
-    - Every existing route (GET/POST/PUT/DELETE /v1/*, /.well-known/*,
-      /proxy/*) works over WS with identical semantics
-    - Auth: bearer token presented at WS-open time via subprotocol; the
-      forwarded HTTP request carries the same bearer to the router, which
-      does the normal scope check
+  ==
   
-  If you find yourself writing subscribe/publish/channel code, STOP —
-  that's the wrong feature.
+  $ { curl -s -H "Authorization: Bearer aiwb_ucSuPdmgqoltMInHTRJmu10gMZYvd6-S"   http://10.30.220.126:7777/v1/workspaces; websocat -H="Sec-WebSocket-Protocol: bearer,aiwb_ucSuPdmgqoltMInHTRJmu10gMZYvd6-S"   ws://10.30.220.126:7777/ws; }                          websocat: WebSocketError: Connection refused (os error 111)      websocat: error running                                          $
   
-  === CONTRACT (matches ai-workbench's wss.ts — must match exactly) ===
+  ==
   
-  Endpoint:  ws://<host>:<port>/ws
-             (single WS endpoint; one connection carries any route)
+  $ curl -s -H "Authorization: Bearer aiwb_ucSuPdmgqoltMInHTRJmu10gMZYvd6-S" \                                                      http://10.30.220.126:7777/v1/workspaces                          $                                                                $                                                                $ curl -s -H "Authorization: Bearer aiwb_ucSuPdmgqoltMInHTRJmu10gMZYvd6-S" http://10.30.220.126:7777/                             $                                                                $
   
-  Auth:      new WebSocket(url, ['bearer', <token>])
-             → client sends Sec-WebSocket-Protocol: bearer, <token>
-             → server MUST echo back Sec-WebSocket-Protocol: bearer in
-               the 101 handshake (the ws library does this automatically
-               if handleProtocols isn't overridden to reject 'bearer')
-             → server extracts <token>, validates it against store
-             → bad token or missing subprotocol → ws.close(4401)
-             → valid → associate token with this WS connection
+  ==
   
-             The token is the SAME bearer token the HTTP API accepts —
-             no new token format, no new scope.
+  $ {                                                              > # 1. Did the installer actually write bind=0.0.0.0 to config.json?                                                              lxc exec aiwb-3f2c7833 -- cat /var/lib/aiwb-host/config.json     # expect: { "bind": "0.0.0.0", "port": 7777, ... }               
+  # 2. How did systemd launch the daemon? Does it know about /var/lib/aiwb-host?                                                    lxc exec aiwb-3f2c7833 -- cat /etc/systemd/system/aiwb-host.service                                                               # Look for: Environment=AIWB_HOST_DIR=/var/lib/aiwb-host         #         or WorkingDirectory=                                                                                                    # 3. Where did the daemon actually read state from? Two places to check:                                                          lxc exec aiwb-3f2c7833 -- ls -la /var/lib/aiwb-host/ 2>/dev/null lxc exec aiwb-3f2c7833 -- ls -la /root/.aiwb-host/ 2>/dev/null   # If BOTH exist → daemon is running from ~/.aiwb-host (its default), installer wrote to /var/lib/aiwb-host                        > }                                                              {                                                                  "bind": "0.0.0.0",                                               "port": 7777                                                   }                                                                [Unit]                                                           Description=AI Workbench Host                                    After=network-online.target                                      Wants=network-online.target                                                                                                       [Service]                                                        Type=simple                                                      Environment="AIWB_HOST_DIR=/var/lib/aiwb-host"                   ExecStart=/usr/bin/node /opt/aiwb-host/src/index.js              Restart=on-failure                                               RestartSec=5                                                     StandardOutput=journal                                           StandardError=journal                                                                                                             [Install]                                                        WantedBy=multi-user.target                                       total 32                                                         drwx------  4 root root 4096 Dec 26 21:22 .                      drwxr-xr-x 38 root root 4096 Dec 26 21:22 ..                     -rw-------  1 root root   37 Dec 26 21:22 .workbench-token       srw-------  1 root root    0 Dec 26 21:22 admin.sock             drwxr-xr-x  2 root root 4096 Dec 26 21:22 audit                  -rw-------  1 root root   40 Dec 26 21:22 config.json            -rw-r--r--  1 root root  257 Dec 26 21:22 host.json              -rw-r--r--  1 root root  548 Dec 26 21:22 tokens.json            drwxr-xr-x  2 root root 4096 Dec 26 21:22 workspaces             ls: cannot access '/root/.aiwb-host/': No such file or directory $
   
-  Frames:    JSON text frames, two shapes:
-  
-    client → server (request):
-      {
-        "id": "req-N",            // string, client-generated, echoed
-        "method": "GET|POST|PUT|DELETE|PATCH",
-        "path": "/v1/audit?limit=10",   // includes query string
-        "headers": { ... },       // optional, flat object, may be {}
-        "body": "..."             // optional, string (already JSON-
-                                  // serialized if JSON)
-      }
-  
-    server → client (unary response, v1):
-      {
-        "id": "req-N",            // same id, echoed
-        "status": 200,
-        "headers": {
-          "content-type": "application/json; charset=utf-8",
-          "content-length": "123"
-        },
-        "body": "{\"ok\":true,...}"  // string, may be empty
-      }
-  
-    Error cases (bad frame JSON, unknown method, handler throws) →
-      still a response frame, not a close:
-        { "id": "<whatever-id-if-parseable>",
-          "status": 400 or 500,
-          "headers": { "content-type": "application/json" },
-          "body": "{\"error\":\"bad_request\",\"detail\":\"...\"}" }
-  
-    Streaming (OPTIONAL for v1, mention as TODO in code comment):
-      server → client { id, chunk, final: false } ... { id, final: true }
-  
-    One bad frame must NOT kill the connection. Response with 400 and
-    keep the connection open.
-  
-  Lifecycle:
-    - Client may close at any time (idle timeout after 60s from workbench)
-    - Server may close with 1001 (going away) on host shutdown
-    - Server closes with 4401 for auth failures at open
-    - No server-side state per connection beyond the token
-  
-  === IMPLEMENTATION ===
-  
-  Approach (recommended — no handler changes):
-  
-    1) src/ws.js (new): WebSocketServer attached to the existing http.Server
-       - import { WebSocketServer } from 'ws'
-       - createWss(httpServer):
-           const wss = new WebSocketServer({ noServer: true })
-           httpServer.on('upgrade', (req, socket, head) => {
-             const url = new URL(req.url, 'http://x')
-             if (url.pathname !== '/ws') return;   // don't intercept
-                                                    // future /proxy ws
-                                                    // upgrades
-             wss.handleUpgrade(req, socket, head, ws => {
-               wss.emit('connection', ws, req)
-             })
-           })
-           return wss
-  
-    2) Auth at connection:
-       wss.on('connection', (ws, req) => {
-         const protos = (req.headers['sec-websocket-protocol'] || '')
-                          .split(',').map(s => s.trim())
-         if (protos[0] !== 'bearer' || !protos[1]) {
-           ws.close(4401, 'missing bearer subprotocol'); return
-         }
-         const token = protos[1]
-         const record = store.verifyToken(token)   // whatever store
-                                                    // already exposes
-         if (!record) {
-           ws.close(4401, 'invalid token'); return
-         }
-         // frames proceed
-       })
-  
-    3) Forward each frame via loopback HTTP:
-       ws.on('message', async (data) => {
-         let frame
-         try { frame = JSON.parse(data.toString()) }
-         catch { return sendError(ws, null, 400, 'invalid json') }
-         const result = await forward(frame, token, port)
-         ws.send(JSON.stringify({
-           id: frame.id, status: result.status,
-           headers: result.headers, body: result.body
-         }))
-       })
-  
-       forward(frame, token, port):
-         - uses node:http.request to 127.0.0.1:<port>
-         - headers = { ...frame.headers }
-           - set Authorization: Bearer <token> IF frame.headers didn't
-             already provide one
-           - set content-type: application/json if body is present and
-             no content-type set
-           - strip hop-by-hop headers: connection, upgrade, transfer-
-             encoding, keep-alive, proxy-authorization, proxy-authenticate
-         - method = frame.method
-         - path = frame.path (includes query)
-         - body = frame.body (if present, .write(body) then .end())
-         - collect response: status, headers, body (Buffer → utf8 string)
-         - return { status, headers, body }
-  
-       For binary responses (proxy GET of image/octet-stream):
-         - detect via response content-type (application/octet-stream,
-           image/*, video/*, audio/*, application/pdf, etc.)
-         - if binary: base64 the body, add `bodyEncoding: "base64"` to
-           the response frame; else bodyEncoding defaults to "utf8"
-         - Note: workbench wss.ts may not handle bodyEncoding yet — flag
-           as v1 limitation in README
-  
-    4) Attach in src/index.js:
-       After httpServer listen:
-         import { createWss } from './ws.js'
-         createWss(httpServer)
-       Log: `WebSocket: ws://<bind>:<port>/ws`
-  
-    5) Cleanup on shutdown:
-       On SIGINT/SIGTERM: wss.clients.forEach(c => c.close(1001, 'shutdown'))
-  
-  Why loopback (vs. fake req/res):
-    - All auth/middleware/scope checks run unchanged (bearerAuth runs
-      on the loopback request because we set Authorization)
-    - All handlers unchanged
-    - Session-cookie console still doesn't get hit (loopback has no
-      cookie; only Authorization)
-    - Only downside: one extra localhost hop per request (~1ms)
-  
-  Alternative (if loopback feels wrong): build a minimal req/res shim
-  that satisfies Express. Do NOT do this without a strong reason —
-  the loopback is simpler and correct.
-  
-  === WHAT NOT TO CHANGE ===
-  
-  - Do NOT change any existing handler (src/handlers/*) — this is a new
-    transport, not a refactor
-  - Do NOT change openapi.yaml to document /ws in the standard schema
-    (OpenAPI 3.1 has no native WS). Optionally add a note under
-    `info.description` mentioning ws://host:port/ws is an additional
-    transport for the same routes. Do NOT add a new path object.
-  - Do NOT add new scopes
-  - Do NOT touch src/handlers/proxy.js — the /proxy/* route still
-    works over WS via loopback (works for JSON bodies; binary flagged
-    as limitation)
-  
-  === TESTS (test/ws.test.js, ~10 tests) ===
-  
-  Test setup note: supertest does NOT support WS. Use a real server:
-      import http from 'node:http'
-      import WebSocket from 'ws'
-      const server = http.createServer(app).listen(0)
-      const port = server.address().port
-      const ws = new WebSocket(
-        `ws://127.0.0.1:${port}/ws`, ['bearer', token]
-      )
-      await once(ws, 'open')
-      ws.send(JSON.stringify({ id: 'req-1', method: 'GET',
-                               path: '/v1/health' }))
-      const msg = await once(ws, 'message')
-      expect(JSON.parse(msg).status).toBe(200)
-      server.close()
-  
-  Tests:
-    1. Handshake with valid bearer → open. GET /v1/health via frame
-       → 200, body matches HTTP
-    2. Handshake with invalid token → close 4401
-    3. Handshake with no subprotocol → close 4401 (or rejected at 101 —
-       either is fine, document which)
-    4. Frame for /.well-known/workbench-host (public route) → 200
-    5. Frame for /v1/status with exec-scope token (no admin) → 200
-       (status requires auth only, not admin)
-    6. Frame for /v1/tokens with exec-scope token → 403 (admin required)
-    7. Frame for /v1/workspaces/nonexistent → 404
-    8. Frame with method=POST, body=JSON → POST /v1/workspaces
-       forwards body correctly → 201
-    9. Two frames on the same connection (id: "req-1", "req-2")
-       → both get responses, ids echoed correctly
-    10. Malformed frame (invalid JSON) → response frame with status 400,
-        connection stays open; then send another valid frame → works
-  
-  Two-or-three happy-path + auth cases are the minimum. Do all 10 if
-  straightforward; skip #10 if the error path is awkward.
-  
-  === REPORT ===
-  
-  Report:
-    - files created/modified
-    - npm test count (was 136 → expect ~146)
-    - confirm the loopback approach worked (or if you chose the shim
-      approach and why)
-    - anything in the contract that was ambiguous
-  
-  === RULES ===
-  
-  DO NOT modify: openapi.yaml (only optionally add a description line,
-  no new paths), DESIGN.md, aiwb-host.plan.ast.md.
-  DO NOT emit ast-md blocks. Only file: blocks.
-> context_files: [aiwb-host-file-0002, aiwb-host-file-0003, aiwb-host-file-0031, aiwb-host-file-0006, aiwb-host-file-0007, aiwb-host-file-0004, aiwb-host-file-0005, aiwb-host-file-0035, aiwb-host-file-0043, aiwb-host-file-0041, aiwb-host-file-0008, aiwb-host-file-0009, aiwb-host-file-0070]
+  ==
+> context_files: [aiwb-host-file-0002, aiwb-host-file-0003, aiwb-host-file-0031, aiwb-host-file-0006, aiwb-host-file-0007, aiwb-host-file-0004, aiwb-host-file-0005, aiwb-host-file-0035, aiwb-host-file-0043, aiwb-host-file-0041, aiwb-host-file-0008, aiwb-host-file-0009, aiwb-host-file-0070, aiwb-host-file-0046, aiwb-host-file-0045]
 > last_build_id: ""
 > last_build_status: ""
 
