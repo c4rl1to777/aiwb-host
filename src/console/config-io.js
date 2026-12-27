@@ -4,6 +4,10 @@ import path from 'node:path';
 export const DEFAULT_CONFIG = {
   bind: '127.0.0.1',
   port: 7777,
+  // bind may be any address the OS can listen on: '127.0.0.1' (loopback only),
+  // '0.0.0.0' (all IPv4 interfaces), '::' (all IPv6 interfaces), or a specific
+  // interface address. Binding to a non-loopback address exposes the host to
+  // the network — protect it with a firewall and/or TLS.
   tls: { certPath: null, keyPath: null },
   passwordHash: null,
   quotaDefaults: { cpu: 1, memMb: 512, diskMb: 1024 },

@@ -462,6 +462,11 @@ paths:
         through the `/proxy/…` reverse proxy. Direct binds to `0.0.0.0` are
         detected and rejected if `servePolicy.bindHost` is `127.0.0.1`.
 
+        When the host itself is bound to a non-loopback address (for example
+        inside a container where the host must be reachable from outside),
+        the loopback-only check is skipped and the host sets `HOST=0.0.0.0`
+        in the child environment so the served process binds all interfaces.
+
         Requires `serve` scope.
       requestBody:
         required: true

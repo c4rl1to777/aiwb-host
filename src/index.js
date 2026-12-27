@@ -26,6 +26,9 @@ export function startDaemon({ port, bind, workRoot } = {}) {
   const { app, store, config } = bootstrap(root);
   const p = Number(port ?? process.env.PORT ?? config?.port ?? 7777);
   const b = bind ?? process.env.BIND ?? config?.bind ?? '127.0.0.1';
+  if (b === '0.0.0.0' || b === '::') {
+    console.warn(`[aiwb-host] WARNING: binding to ${b} exposes the host on all interfaces. Ensure a firewall or TLS proxy protects port ${p}.`);
+  }
 
   const server = app.listen(p, b, () => {
     console.log(`aiwb-host listening on http://${b}:${p}`);

@@ -188,6 +188,18 @@ function enforceLoopbackEnabled(options) {
   return process.platform === 'linux';
 }
 
+/**
+ * The host's own listen address. When the host is bound to a non-loopback
+ * address (e.g. inside a container where the host must be reachable from
+ * outside), a served process binding to 0.0.0.0 is not a leak — it is the
+ * only way the proxy can reach it from another network namespace. In that
+ * case we skip the loopback-only bind check.
+ */
+function hostBoundToLoopback(options) {
+  const bind = options?.bind ?? options?.config?.bind ?? process.env.BIND ?? '127.0.0.1';
+  return bind === '127.0.0.1' || bind === '::1' || bind === 'localhost';
+}
+
 export function makeStartServeHandler(store, registry, options = {}) {
   return async (req, res) => {
     const { id } = req.params;
@@ -244,6 +256,12 @@ export function makeStartServeHandler(store, registry, options = {}) {
     }
 
     const env = buildEnv(body.env, port);
+    // When the host is bound to a non-loopback address (e.g. inside a
+    // container), tell the served process to bind all interfaces so the
+    // proxy can reach it. Otherwise keep it on loopback.
+    if (!hostBoundToLoopback(options)) {
+      env.HOST = '0.0.0.0';
+    }
 
     // eslint-disable-next-line no-console
     console.log(`[aiwb-host] serve.start ws=${id} cmd=${body.command} args=${JSON.stringify(args)} cwd=${cwdRes.abs} port=${port} readinessPath=${readinessPath} timeoutMs=${readinessTimeoutMs} envKeys=${JSON.stringify(Object.keys(body.env || {}))} PATH=${env.PATH}`);
@@ -381,8 +399,10 @@ export function makeStartServeHandler(store, registry, options = {}) {
       });
     }
 
-    // Bind-address enforcement (Linux only, best-effort).
-    if (enforceLoopbackEnabled(options)) {
+    // Bind-address enforcement (Linux only, best-effort). Skipped when the
+    // host itself is bound to a non-loopback address (e.g. in a container),
+    // because then a wildcard bind by the served process is expected.
+    if (enforceLoopbackEnabled(options) && hostBoundToLoopback(options)) {
       const check = checkBindAddress(port);
       // eslint-disable-next-line no-console
       console.log(`[aiwb-host] serve.start bind-check ws=${id} port=${port} checked=${check.checked}${check.checked ? ' loopbackOnly=' + check.loopbackOnly : ' reason=' + (check.reason || 'unknown')}`);
@@ -398,6 +418,9 @@ export function makeStartServeHandler(store, registry, options = {}) {
           diagnostics: { port, raw: check.raw },
         });
       }
+    } else if (enforceLoopbackEnabled(options)) {
+      // eslint-disable-next-line no-console
+      console.log(`[aiwb-host] serve.start bind-check skipped ws=${id} port=${port}: host is bound to a non-loopback address`);
     }
 
     const serveId = generateServeId();
