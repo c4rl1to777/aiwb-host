@@ -7,7 +7,7 @@ export function makeDiscoveryHandler(store) {
       id: host.id,
       name: host.name,
       owner: host.owner,
-      capabilities: host.capabilities,
+      capabilities: ['workspaces.list', ...host.capabilities],
     });
   };
 }

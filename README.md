@@ -113,7 +113,7 @@ Open `http://127.0.0.1:7777/admin` in a browser. First visit goes to `/admin/set
 
 2. In AI Workbench, register a **Host** service with `baseUrl` `http://127.0.0.1:7777` and that token.
 
-3. The workbench discovers what the host offers from `GET /.well-known/workbench-host` (`version`, `protocolVersion`, `id`, `name`, `owner`, `capabilities`). That response is the ceiling of what any peer or sandbox will ever see — the owner narrows it per invitation.
+3. The workbench discovers what the host offers from `GET /.well-known/workbench-host` (`version`, `protocolVersion`, `id`, `name`, `owner`, `capabilities`). That response is the ceiling of what any peer or sandbox will ever see — the owner narrows it per invitation. The advertised `capabilities` include `workspaces.list`, which the workbench maps to `GET /v1/workspaces` (any valid token may call it; no extra scope required).
 
 4. A sandbox that uses the host declares `net:service:<service-id>` in its manifest. Install dialog once, run gate once — then the sandbox can call the host many times.
 

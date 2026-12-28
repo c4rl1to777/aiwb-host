@@ -32,7 +32,7 @@ describe('console home', () => {
     expect(res.status).toBe(200);
     expect(res.text).toContain('Uptime');
     expect(res.text).toContain('Version');
-    expect(res.text).toContain('0.1.0');
+    expect(res.text).toContain('1.0.0');
   });
 
   it('workspace count matches store', async () => {

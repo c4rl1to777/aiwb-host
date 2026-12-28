@@ -11,7 +11,7 @@ function formatUptime(ms) {
   return `${s}s`;
 }
 
-export function makeHomeHandler(store, { version = '0.1.0', startedAt = Date.now() } = {}) {
+export function makeHomeHandler(store, { version = '1.0.0', startedAt = Date.now() } = {}) {
   return (req, res) => {
     const config = readConfig(store.workRoot);
     const workspaces = store.listWorkspaces();

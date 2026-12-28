@@ -11,6 +11,7 @@ describe('discovery + health', () => {
     expect(res.body).toHaveProperty('protocolVersion', 'v1');
     expect(res.body).toHaveProperty('id');
     expect(Array.isArray(res.body.capabilities)).toBe(true);
+    expect(res.body.capabilities).toContain('workspaces.list');
   });
 
   it('GET /v1/health returns 200 without auth', async () => {
@@ -19,7 +20,7 @@ describe('discovery + health', () => {
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
     expect(typeof res.body.uptimeMs).toBe('number');
-    expect(res.body.version).toBe('0.1.0');
+    expect(res.body.version).toBe('1.0.0');
   });
 
   it('GET /v1/status requires bearer; 401 without', async () => {

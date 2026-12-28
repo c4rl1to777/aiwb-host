@@ -108,7 +108,7 @@ paths:
                       per-invitation.
                     items:
                       type: string
-                      enum: [exec, fs:read, fs:write, fs:list, serve, peers]
+                      enum: [workspaces.list, exec, fs:read, fs:write, fs:list, serve, peers]
                   publicKey:
                     type: string
                     description: |
